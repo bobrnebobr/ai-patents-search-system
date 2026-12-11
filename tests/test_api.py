@@ -1,6 +1,6 @@
 from litestar.testing import TestClient
 
-from src.app import app, create_app
+from src.app import create_app
 from src.config import Settings
 from src.pipeline.runtime import QueueFullError
 
@@ -17,7 +17,7 @@ class FakePipeline:
 
 
 def test_healthz_returns_ok() -> None:
-    with TestClient(app=app) as client:
+    with TestClient(app=create_app(settings=Settings(pipeline_enabled=False))) as client:
         response = client.get("/healthz")
 
     assert response.status_code == 200
@@ -25,7 +25,11 @@ def test_healthz_returns_ok() -> None:
 
 
 def test_version_returns_injected_version() -> None:
-    settings = Settings(app_version="0.1.0", app_commit_sha="test-commit")
+    settings = Settings(
+        app_version="0.1.0",
+        app_commit_sha="test-commit",
+        pipeline_enabled=False,
+    )
 
     with TestClient(app=create_app(settings=settings)) as client:
         response = client.get("/api/v1/version")
@@ -38,7 +42,7 @@ def test_version_returns_injected_version() -> None:
 
 
 def test_healthz_includes_request_id() -> None:
-    with TestClient(app=app) as client:
+    with TestClient(app=create_app(settings=Settings(pipeline_enabled=False))) as client:
         response = client.get("/healthz")
 
     assert response.status_code == 200
@@ -46,7 +50,7 @@ def test_healthz_includes_request_id() -> None:
 
 
 def test_process_accepts_patent_batch() -> None:
-    application = create_app(settings=Settings())
+    application = create_app(settings=Settings(pipeline_enabled=False))
     pipeline = FakePipeline()
     with TestClient(app=application) as client:
         application.state.pipeline = pipeline
@@ -61,7 +65,7 @@ def test_process_accepts_patent_batch() -> None:
 
 
 def test_process_sheds_load_with_retry_after() -> None:
-    application = create_app(settings=Settings(retry_after_seconds=7))
+    application = create_app(settings=Settings(pipeline_enabled=False, retry_after_seconds=7))
     with TestClient(app=application) as client:
         application.state.pipeline = FakePipeline(full=True)
         response = client.post(
@@ -74,7 +78,7 @@ def test_process_sheds_load_with_retry_after() -> None:
 
 
 def test_process_returns_503_when_pipeline_is_disabled() -> None:
-    application = create_app(settings=Settings())
+    application = create_app(settings=Settings(pipeline_enabled=False))
     with TestClient(app=application) as client:
         response = client.post(
             "/process",

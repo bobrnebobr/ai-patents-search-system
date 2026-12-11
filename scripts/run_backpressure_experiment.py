@@ -72,6 +72,7 @@ async def run(args: argparse.Namespace) -> None:
     with args.output.open("w", newline="", encoding="utf-8") as target:
         writer = csv.DictWriter(target, fieldnames=fields)
         writer.writeheader()
+
         async def send_load() -> None:
             async with httpx.AsyncClient(timeout=10) as client:
                 for record in itertools.cycle(records):
@@ -102,9 +103,7 @@ async def run(args: argparse.Namespace) -> None:
                     )
                     rabbit.raise_for_status()
                     queue = rabbit.json()
-                    completed, mean_task_seconds = await task_metrics(
-                        args.database_url, started_at
-                    )
+                    completed, mean_task_seconds = await task_metrics(args.database_url, started_at)
                     async with counters_lock:
                         accepted = int(counters["accepted"])
                         rejected = int(counters["rejected"])

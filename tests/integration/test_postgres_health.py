@@ -9,7 +9,10 @@ from src.config import Settings
 @pytest.mark.integration
 def test_health_with_real_postgres() -> None:
     with PostgresContainer("postgres:16-alpine", driver=None) as postgres:
-        settings = Settings(database_url=postgres.get_connection_url())
+        settings = Settings(
+            database_url=postgres.get_connection_url(),
+            pipeline_enabled=False,
+        )
         with TestClient(app=create_app(settings=settings)) as client:
             healthy_response = client.get("/api/v1/health")
 
