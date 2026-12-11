@@ -1,18 +1,21 @@
 """Stream JSONL patents into the bounded queue without an in-memory backlog."""
-from pathlib import Path
-from pydantic import ValidationError
-from src.config import Settings
-from src.pipeline.runtime import PipelineRuntime, QueueFullError
-from src.pipeline.schemas import Patent, TaskMessage
+
 import argparse
 import asyncio
 import json
 import sys
+from pathlib import Path
 
+from pydantic import ValidationError
+
+from src.config import Settings
+from src.pipeline.runtime import PipelineRuntime, QueueFullError
+from src.pipeline.schemas import Patent, TaskMessage
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
+
 
 async def publish(path: Path) -> None:
     if not path.is_file():
