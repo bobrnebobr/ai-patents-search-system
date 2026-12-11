@@ -1,3 +1,4 @@
+import pytest
 from litestar.testing import TestClient
 from testcontainers.community.postgres import PostgresContainer
 
@@ -5,6 +6,7 @@ from src.app import create_app
 from src.config import Settings
 
 
+@pytest.mark.integration
 def test_health_with_real_postgres() -> None:
     with PostgresContainer("postgres:16-alpine", driver=None) as postgres:
         settings = Settings(database_url=postgres.get_connection_url())
