@@ -1,4 +1,20 @@
 services:
+  rabbitmq:
+    image: rabbitmq:4.1-management-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: patent
+      RABBITMQ_DEFAULT_PASS: patent
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    networks:
+      - ai-patent-search-network
+
   ml:
     build:
       context: ./ml
@@ -73,10 +89,21 @@ services:
       LOG_LEVEL: INFO
       APP_VERSION: "0.1.0"
       APP_COMMIT_SHA: "local"
+      PIPELINE_ENABLED: "true"
+      RABBITMQ_URL: "amqp://patent:patent@rabbitmq:5672/"
+      QUEUE_MAX_LENGTH: "40"
+      BACKPRESSURE_ENABLED: "${BACKPRESSURE_ENABLED:-true}"
+      TASK_QUEUE: "${TASK_QUEUE:-patent.tasks}"
+      DLQ_QUEUE: "${DLQ_QUEUE:-patent.tasks.dlq}"
+      RUSTFS_ENDPOINT: "${RUSTFS_ENDPOINT:-}"
+      RUSTFS_ACCESS_KEY: "${RUSTFS_ACCESS_KEY:-}"
+      RUSTFS_SECRET_KEY: "${RUSTFS_SECRET_KEY:-}"
     ports:
       - "8000:8000"
     depends_on:
       postgres:
+        condition: service_healthy
+      rabbitmq:
         condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "uv run python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)\""]
@@ -99,6 +126,43 @@ services:
         reservations:
           cpus: "0.25"
           memory: 128M
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["uv", "run", "--no-sync", "faststream", "run", "src.worker:app"]
+    environment:
+      DATABASE_URL: "postgresql://postgres:postgres@postgres:5432/ai_patent_search"
+      RABBITMQ_URL: "amqp://patent:patent@rabbitmq:5672/"
+      WORKER_CONCURRENCY: "2"
+      INFERENCE_THREADS: "${INFERENCE_THREADS:-1}"
+      BACKPRESSURE_ENABLED: "${BACKPRESSURE_ENABLED:-true}"
+      TASK_QUEUE: "${TASK_QUEUE:-patent.tasks}"
+      DLQ_QUEUE: "${DLQ_QUEUE:-patent.tasks.dlq}"
+      INFERENCE_DELAY_SECONDS: "1"
+      MODEL_BACKEND: "${MODEL_BACKEND:-local}"
+      LOCAL_ENCODER_PATH: "/models/bge-m3"
+      LOCAL_CLASSIFIER_PATH: "/classifier/head.pt"
+      LOCAL_CLASSIFIER_META_PATH: "/classifier/head_meta.json"
+      MLFLOW_TRACKING_URI: "${MLFLOW_TRACKING_URI:-}"
+      MLFLOW_TRACKING_USERNAME: "${MLFLOW_TRACKING_USERNAME:-}"
+      MLFLOW_TRACKING_PASSWORD: "${MLFLOW_TRACKING_PASSWORD:-}"
+      RUSTFS_ENDPOINT: "${RUSTFS_ENDPOINT:-}"
+      RUSTFS_ACCESS_KEY: "${RUSTFS_ACCESS_KEY:-}"
+      RUSTFS_SECRET_KEY: "${RUSTFS_SECRET_KEY:-}"
+      RUSTFS_BUCKET: "${RUSTFS_BUCKET:-patent-results}"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - ai-patent-search-network
+    volumes:
+      - ./models/bge-m3:/models/bge-m3:ro
+      - ./scripts/work:/classifier:ro
     restart: unless-stopped
 
 volumes:

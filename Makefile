@@ -3,8 +3,8 @@
 UV ?= uv
 COMPOSE ?= docker compose
 
-.PHONY: help install run test test-integration lint format pre-commit-install pre-commit check \
-	postgres-up up down logs compose-check
+.PHONY: help install run worker test test-integration lint format pre-commit-install pre-commit check \
+	postgres-up up down logs compose-check scale-worker
 
 help: ## Показать доступные команды
 	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_-]+:.*## / {printf "  %-20s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -14,6 +14,12 @@ install: ## Установить зависимости из lock-файла
 
 run: ## Запустить приложение локально с hot reload
 	$(UV) run uvicorn src.app:app --host 0.0.0.0 --port 8000 --reload --no-access-log
+
+worker: ## Запустить FastStream worker
+	$(UV) run faststream run src.worker:app
+
+scale-worker: ## Запустить два экземпляра worker
+	$(COMPOSE) up -d --scale worker=2 worker
 
 test: ## Запустить все тесты
 	$(UV) run pytest

@@ -2,7 +2,7 @@ FROM python:3.12-slim
 
 WORKDIR /app
 
-COPY --from=ghcr.io/astral-sh/uv:0.12.18 /uv /usr/local/bin/uv
+RUN pip install uv==0.12.18
 
 ARG APP_VERSION=0.1.0
 ARG APP_COMMIT_SHA=local

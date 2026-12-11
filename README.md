@@ -88,7 +88,7 @@ docker compose up --build
 После запуска доступны:
 
 - API: <http://localhost:8000>;
-- PostgreSQL с хоста: `localhost:5433`;
+- PostgreSQL с хоста: `localhost:5432`;
 - PostgreSQL внутри Compose-сети: `postgres:5432`.
 
 Посмотреть логи:
@@ -118,11 +118,11 @@ docker compose down --volumes
 docker compose up -d postgres
 ```
 
-При таком запуске база доступна на порту `5433`, поэтому перед запуском приложения нужно
+При таком запуске база доступна на порту `5432`, поэтому перед запуском приложения нужно
 задать строку подключения:
 
 ```bash
-export DATABASE_URL=postgresql://postgres:postgres@localhost:5433/ai_patent_search
+export DATABASE_URL=postgresql://postgres:postgres@localhost:5432/ai_patent_search
 uv run uvicorn src.app:app --host 0.0.0.0 --port 8000 --reload --no-access-log
 ```
 
@@ -308,7 +308,7 @@ docker build \
 
 ```bash
 docker run --rm -p 8000:8000 \
-  -e DATABASE_URL=postgresql://postgres:postgres@host.docker.internal:5433/ai_patent_search \
+  -e DATABASE_URL=postgresql://postgres:postgres@host.docker.internal:5432/ai_patent_search \
   ai-patent-radar:local
 ```
 
@@ -379,3 +379,180 @@ docker compose config -q
 
 После успешного commit и push GitHub Actions выполняет CI-проверки. Push в `main`
 дополнительно собирает и публикует новую версию контейнерного образа в GHCR.
+
+
+## Конвейер разметки патентов
+
+В проект добавлен ограниченный конвейер `HTTP/JSONL source → RabbitMQ → FastStream
+worker → PostgreSQL + RustFS`. Endpoint задания — `POST /process` (пакет патентов в теле).
+
+```text
+POST /process ──publisher confirm──> patent.tasks (max 100 ready)
+                                           │ prefetch=2
+                                           ▼
+                                    FastStream worker
+                                    модели загружаются один раз
+                                           │
+                         ┌─────────────────┴─────────────────┐
+                         ▼                                   ▼
+                  pipeline_tasks                     RustFS labels/<task>.json
+                         │
+             3 неуспешные доставки
+                         ▼
+                  patent.tasks.dlq
+```
+
+### Почему это противодавление
+
+`patent.tasks` — durable quorum queue с `x-max-length=QUEUE_MAX_LENGTH` и
+`x-overflow=reject-publish`. Publisher confirms включены по умолчанию в FastStream. Когда
+очередь заполнена, RabbitMQ отвечает издателю `basic.nack`, а не удаляет старую задачу.
+
+Пакетный источник [scripts/publish_patents.py](scripts/publish_patents.py) читает JSONL
+построчно. При NACK он удерживает только текущую задачу, ждёт `Retry-After` и повторяет её.
+Поэтому память источника ограничена размером одной записи, а установившаяся скорость
+публикации автоматически становится равна скорости освобождения очереди воркерами.
+
+Для HTTP-клиента ожидание недопустимо: `/process` удаляет созданную запись `PENDING` и
+немедленно возвращает `503 Service Unavailable` с `Retry-After`. Это **load shedding**:
+задача не принимается внутрь системы и ответственность остаётся у клиента. В отличие от
+этого JSONL-источник находится внутри управляемого контура и действительно замедляется —
+это backpressure.
+
+`WORKER_CONCURRENCY=2`, поэтому `prefetch_count=2`: RabbitMQ одновременно отдаёт одному
+процессу не более двух неподтверждённых задач. Это ровно фактическая конкурентность
+RabbitMQ subscriber в FastStream. Синхронные inference и S3 `put_object` выполняются
+через `asyncio.to_thread`, поэтому event loop не блокируется. Второй процесс worker
+получает задачи из той же очереди и удваивает совокупную конкурентность без изменения кода.
+
+### Надёжность
+
+- `AckPolicy.NACK_ON_ERROR`: ACK отправляется только после сохранения JSON в RustFS и
+  фиксации URI в PostgreSQL. Ошибка приводит к повторной доставке.
+- `x-delivery-limit=3` ограничивает число доставок quorum queue; затем RabbitMQ направляет
+  сообщение через DLX в `patent.tasks.dlq`.
+- `task_id` — primary key в PostgreSQL, а RustFS key всегда
+  `labels/<task_id>.json`. Перед inference воркер проверяет `DONE`, поэтому повторная
+  доставка не создаёт второй результат.
+- FastStream настроен с `graceful_timeout=60`: при SIGTERM прекращается получение новых
+  сообщений, а уже запущенные handlers ожидаются до завершения.
+
+Есть небольшой неизбежный at-least-once интервал между записью объекта в RustFS и UPDATE
+PostgreSQL. Повтор в этом интервале безопасен: объект записывается по тому же ключу.
+
+### Формат API
+
+```bash
+curl -i http://localhost:8000/process \
+  -H 'content-type: application/json' \
+  -d '[{"patent_id":"EP-1","title":"Neural search","abstract":"Vector retrieval"}]'
+```
+
+Успешный ответ — `202`:
+
+```json
+{"task_id":"7d298729-c21c-4a56-8833-b178f3fb46df","status":"PENDING"}
+```
+
+При заполненной/недоступной очереди — `503` и `Retry-After: 2`; запись с таким `task_id`
+не остаётся в `pipeline_tasks`.
+
+### Запуск
+
+По умолчанию используется локальный backend:
+
+- encoder: `models/bge-m3` (2.1 ГБ, уже находится в репозитории);
+- classifier head: `scripts/work/head.pt` и `head_meta.json` (67 МБ).
+
+Скопировать `.env.example` в `.env` и заполнить только `RUSTFS_*`. Секреты в git не
+сохраняются. Для проверки MLflow alias вместо локальных файлов установить
+`MODEL_BACKEND=mlflow` и заполнить `MLFLOW_*`.
+
+Самый быстрый локальный запуск, без сборки большого Docker image:
+
+```bash
+cp .env.example .env
+docker compose up -d rabbitmq postgres
+
+# terminal 1
+set -a; source .env; set +a
+export PIPELINE_ENABLED=true
+uv run uvicorn src.app:app --host 0.0.0.0 --port 8000 --no-access-log
+
+# terminal 2
+set -a; source .env; set +a
+uv run faststream run src.worker:app
+```
+
+RabbitMQ Management доступен на <http://localhost:15672> (`patent` / `patent`).
+Полностью контейнерный запуск — `docker compose up --build`. Второй worker: `docker compose up -d --scale worker=2 worker`.
+
+### Эксперимент
+
+Сначала создать воспроизводимую сбалансированную выборку из `test` части parquet. Готовая
+выборка из 300 записей уже лежит в `data/experiment/patents.jsonl`:
+
+```bash
+uv run python scripts/make_experiment_sample.py --size 300 --seed 42
+```
+
+Скрипт нагрузки каждую секунду пишет CSV: глубину ready/unacked, принятые задачи/с,
+число 503, p95 API, RSS источника и worker, число завершённых задач и среднее полное время
+задачи. Перед каждым прогоном очистить таблицу и использовать новое имя очереди либо удалить
+старую очередь через RabbitMQ Management.
+
+Один worker, bounded queue:
+
+```bash
+docker compose exec -T postgres psql -U postgres -d ai_patent_search \
+  -c 'TRUNCATE pipeline_tasks'
+uv run python scripts/run_backpressure_experiment.py \
+  --duration 120 --queue patent.tasks \
+  --output experiments/bounded-1-worker.csv
+```
+
+Два worker:
+
+```bash
+docker compose up -d --scale worker=2 worker
+uv run python scripts/run_backpressure_experiment.py \
+  --duration 120 --queue patent.tasks \
+  --output experiments/bounded-2-workers.csv
+```
+
+Контроль без ограничения запускается на **другом имени очереди**, потому что RabbitMQ не
+позволяет переобъявить существующую очередь с другими arguments:
+
+```bash
+export BACKPRESSURE_ENABLED=false
+export TASK_QUEUE=patent.tasks.unbounded
+export DLQ_QUEUE=patent.tasks.unbounded.dlq
+# перезапустить app и worker с этими переменными, затем:
+uv run python scripts/run_backpressure_experiment.py \
+  --duration 120 --queue patent.tasks.unbounded \
+  --output experiments/unbounded-1-worker.csv
+```
+
+Построить итоговые графики и напечатать сводные числа для переноса в README:
+
+```bash
+uv run python scripts/plot_backpressure_results.py \
+  experiments/unbounded-1-worker.csv \
+  experiments/bounded-1-worker.csv \
+  experiments/bounded-2-workers.csv \
+  --output experiments/comparison.png
+```
+
+Ожидаемые и проверяемые инварианты:
+
+| Режим | Глубина очереди | RSS источника | Скорость при 1/2 worker | Перегрузка API |
+|---|---:|---:|---:|---|
+| без ограничений | растёт примерно линейно | зависит от реализации источника | источник быстрее worker | задачи принимаются до исчерпания ресурсов |
+| bounded, 1 worker | `≤ 100` ready | стабильный | базовая измеренная | немедленный 503 |
+| bounded, 2 workers | `≤ 100` ready | стабильный | выше базовой | 503 становится реже |
+
+С локальной настоящей моделью не следует ожидать ровно 2/4 задачи в секунду: скорость
+зависит от CPU. Проверяется рост установившейся скорости после добавления второго worker;
+`INFERENCE_THREADS=1` не даёт одному inference занять все CPU-ядра. Отдельная smoke-проверка локальных весов дала загрузку 1.39 с и
+inference одной пары 7.53 с на текущей машине; это не нагрузочный результат и в итоговую
+таблицу эксперимента не подставляется.

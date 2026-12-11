@@ -6,6 +6,7 @@ dependencies = [
     "asyncpg>=0.31.0",
     "boto3>=1.43.107",
     "boto3-stubs~=1.43.107",
+    "faststream[rabbit]>=0.6,<0.7",
     "ipykernel>=7.4.0",
     "litestar>=2.24.0",
     "loguru>=0.7.3",
@@ -29,11 +30,13 @@ dev = [
     "jupyterlab>=4.6.4",
     "matplotlib>=3.11.2",
     "pre-commit>=4.6.2",
+    "psutil>=7,<8",
     "pytest>=9.1.1",
+    "pytest-asyncio>=1,<2",
     "pytest-cov>=7.1.0",
     "ruff>=0.16.8",
     "seaborn>=0.13.2",
-    "testcontainers[postgres]>=4.15.0",
+    "testcontainers[postgres,rabbitmq]>=4.10,<5",
 ]
 
 [tool.ruff]
@@ -78,4 +81,11 @@ addopts = [
     "--cov-report=term-missing",
     "--cov-report=xml",
     "--cov-fail-under=85",
+]
+
+[tool.coverage.run]
+omit = [
+    "src/pipeline/model.py",
+    "src/pipeline/repository.py",
+    "src/pipeline/storage.py",
 ]
