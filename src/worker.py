@@ -1,6 +1,8 @@
 import asyncio
-from collections.abc import Callable
+import logging
+from collections.abc import AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 
 from faststream import FastStream
 from faststream.rabbit import RabbitBroker
@@ -9,6 +11,7 @@ from loguru import logger
 from src.clients.qdrant_index import QdrantIndexClient
 from src.clients.s3 import S3ResultStore
 from src.config import Settings
+from src.logging_config import setup_logging
 from src.messaging.broker import WorkerBroker
 from src.messaging.subscribers import register_task_subscriber
 from src.ml.specter_index import SpecterDocumentEncoder
@@ -22,6 +25,7 @@ from src.services.processing import (
     TaskProcessor,
     WorkerModel,
 )
+from src.telemetry import log_exception, start_telemetry
 
 
 def create_classifier(settings: Settings) -> WorkerModel:
@@ -47,7 +51,16 @@ def build_worker(
 ) -> tuple[FastStream, RabbitBroker]:
     config = settings or Settings()
     broker = WorkerBroker(config)
-    app = FastStream(broker)
+
+    @asynccontextmanager
+    async def logging_lifespan() -> AsyncIterator[None]:
+        # FastStream logs startup before calling on_startup.
+        setup_logging(config.log_level, "worker")
+        yield
+
+    app = FastStream(
+        broker, logger=logging.getLogger("faststream.application"), lifespan=logging_lifespan
+    )
     repo = repository or TaskRepository(config.database_url)
     selected_model_factory = model_factory or create_classifier
     executor = ThreadPoolExecutor(
@@ -58,10 +71,13 @@ def build_worker(
     )
     processor: TaskProcessor
     indexer: PatentIndexer | None = None
+    telemetry = None
 
     @app.on_startup
     async def initialize() -> None:
-        nonlocal processor, indexer
+        nonlocal processor, indexer, telemetry
+        setup_logging(config.log_level, "worker")
+        telemetry = start_telemetry("worker")
         try:
             await repo.initialize()
             encoder = (
@@ -73,23 +89,34 @@ def build_worker(
             processor = TaskProcessor(
                 repo, classifier, indexer, executor, max_attempts=config.max_delivery_attempts
             )
-        except BaseException:
+        except BaseException as error:
+            log_exception("worker.startup.failed", error)
             try:
-                await close()
+                await close_resources()
             except Exception as error:  # noqa: BLE001 - Preserve the startup error.
-                logger.warning(
-                    "Could not clean up failed worker startup ({})", type(error).__name__
-                )
+                log_exception("worker.startup.cleanup_failed", error)
             raise
 
-    @app.after_shutdown
-    async def close() -> None:
+    @app.on_shutdown
+    async def begin_shutdown() -> None:
+        logger.bind(event="worker.shutdown.start").info("Worker shutdown started")
+
+    async def close_resources() -> None:
         try:
             if indexer is not None:
                 await indexer.close()
         finally:
-            await asyncio.to_thread(executor.shutdown, wait=True, cancel_futures=True)
-            await asyncio.to_thread(classifier.close)
+            try:
+                await asyncio.to_thread(executor.shutdown, wait=True, cancel_futures=True)
+                await asyncio.to_thread(classifier.close)
+            finally:
+                if telemetry is not None:
+                    await asyncio.to_thread(telemetry.close)
+
+    @app.after_shutdown
+    async def close() -> None:
+        await close_resources()
+        logger.bind(event="worker.shutdown.end").info("Worker shutdown completed")
 
     async def process(message: TaskMessage) -> ProcessingOutcome:
         return await processor.process(message)
@@ -99,3 +126,12 @@ def build_worker(
 
 
 app, broker = build_worker()
+
+
+if __name__ == "__main__":
+    setup_logging(Settings().log_level, "worker")
+    try:
+        asyncio.run(app.run())
+    except Exception as error:  # noqa: BLE001 - Log safe stack traces at the process boundary.
+        log_exception("worker.process.failed", error)
+        raise SystemExit(1) from None

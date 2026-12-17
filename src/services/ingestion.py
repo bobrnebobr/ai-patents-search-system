@@ -4,6 +4,7 @@ import re
 from collections.abc import AsyncIterator, Callable, Iterator
 from datetime import date, timedelta
 from hashlib import sha256
+from time import perf_counter
 from typing import Protocol
 from uuid import NAMESPACE_URL, uuid5
 
@@ -17,10 +18,12 @@ from src.clients.epo import (
     Publication,
 )
 from src.config import Settings
+from src.logging_config import task_context
 from src.messaging.errors import QueueFullError
 from src.repositories.import_runs import ImportRuns
 from src.schemas import Patent, TaskMessage
 from src.services.tasks import TaskSubmissionPort
+from src.telemetry import add_event, metrics, span
 
 LOGGER = logging.getLogger(__name__)
 SOURCE = "epo"
@@ -209,18 +212,30 @@ class EpoImporter:
             end = page.end
 
     async def _submit(self, message: TaskMessage) -> None:
-        for attempt in range(1, self.settings.epo_publish_retry_limit + 1):
-            try:
-                await self.publisher.submit(message)
-                return
-            except QueueFullError:
-                if attempt == self.settings.epo_publish_retry_limit:
-                    raise
-                if attempt == 1 or attempt % 10 == 0:
-                    LOGGER.info(
-                        "Waiting for queue capacity for %s (attempt %s)", message.task_id, attempt
-                    )
-                await asyncio.sleep(self.settings.retry_after_seconds)
+        with (
+            task_context(message.task_id),
+            span(
+                "source.task",
+                attributes={"task.id": str(message.task_id), "task.type": message.task_type},
+            ),
+        ):
+            for attempt in range(1, self.settings.epo_publish_retry_limit + 1):
+                try:
+                    await self.publisher.submit(message)
+                    metrics().source_published.add(1)
+                    return
+                except QueueFullError:
+                    if attempt == self.settings.epo_publish_retry_limit:
+                        raise
+                    if attempt == 1 or attempt % 10 == 0:
+                        LOGGER.info("Waiting for queue capacity (attempt %s)", attempt)
+                    delay = self.settings.retry_after_seconds
+                    add_event("source.backpressure", {"attempt": attempt, "wait_seconds": delay})
+                    started = perf_counter()
+                    try:
+                        await asyncio.sleep(delay)
+                    finally:
+                        metrics().source_wait.record(perf_counter() - started)
 
     async def _import_day(self, day: date, run_id: int, next_start: int) -> None:
         seen: set[str] = set()

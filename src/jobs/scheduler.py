@@ -10,6 +10,8 @@ from apscheduler.triggers.cron import CronTrigger
 
 from src.config import Settings
 from src.jobs.sync_epo import run_default_sync
+from src.logging_config import setup_logging
+from src.telemetry import start_telemetry
 
 LOGGER = logging.getLogger(__name__)
 JOB_ID = "epo_sync"
@@ -84,10 +86,12 @@ async def run_scheduler(settings: Settings) -> None:
 
 def main() -> None:
     settings = Settings()
-    logging.basicConfig(
-        level=settings.log_level.upper(), format="%(asctime)s %(levelname)s %(message)s"
-    )
-    asyncio.run(run_scheduler(settings))
+    setup_logging(settings.log_level, "scheduler")
+    telemetry = start_telemetry("scheduler")
+    try:
+        asyncio.run(run_scheduler(settings))
+    finally:
+        telemetry.close()
 
 
 if __name__ == "__main__":

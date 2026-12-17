@@ -18,6 +18,7 @@ from src.services.tasks import (
     TaskResultUnavailableError,
     TaskUnavailableError,
 )
+from src.telemetry import record_error
 
 
 def upstream_error(request: Request, error: UpstreamError) -> Response:
@@ -31,6 +32,7 @@ def upstream_error(request: Request, error: UpstreamError) -> Response:
 
 
 def task_unavailable(request: Request, error: TaskUnavailableError) -> Response:
+    record_error(error)
     headers = {"Retry-After": str(request.app.state.settings.retry_after_seconds)}
     if error.task_id is not None:
         headers["X-Task-Id"] = str(error.task_id)

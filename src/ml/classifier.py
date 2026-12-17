@@ -26,6 +26,10 @@ class PatentClassifier(CachedEncoder):
             load_registered_models(settings)
         )
         self.model_uri = self.model_versions["classifier"]
+        self.model_aliases = {
+            "encoder": settings.encoder_model_uri.rsplit("@", 1)[-1],
+            "classifier": settings.classifier_model_uri.rsplit("@", 1)[-1],
+        }
         self.delay = settings.inference_delay_seconds
 
     def _encode_batch(self, texts: list[str]) -> np.ndarray:

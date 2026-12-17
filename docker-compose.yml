@@ -1,3 +1,6 @@
+include:
+  - ./observability/compose.yaml
+
 x-build: &radar-build
   context: .
   dockerfile: Dockerfile
@@ -5,7 +8,22 @@ x-build: &radar-build
     APP_VERSION: "${APP_VERSION:-0.1.0}"
     APP_COMMIT_SHA: "${APP_COMMIT_SHA:-local}"
 
+x-telemetry: &telemetry
+  OTEL_SDK_DISABLED: "${OTEL_SDK_DISABLED:-true}"
+  OTEL_EXPORTER_OTLP_ENDPOINT: "${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4318}"
+  OTEL_TRACES_EXPORTER: "${OTEL_TRACES_EXPORTER:-otlp}"
+  OTEL_METRICS_EXPORTER: "${OTEL_METRICS_EXPORTER:-otlp}"
+  OTEL_TRACES_SAMPLER: "${OTEL_TRACES_SAMPLER:-parentbased_always_on}"
+  OTEL_TRACES_SAMPLER_ARG: "${OTEL_TRACES_SAMPLER_ARG:-}"
+  OTEL_RESOURCE_ATTRIBUTES: "${OTEL_RESOURCE_ATTRIBUTES:-deployment.environment.name=lab}"
+  OTEL_EXPORTER_OTLP_TIMEOUT: "${OTEL_EXPORTER_OTLP_TIMEOUT:-2}"
+  OTEL_METRIC_EXPORT_INTERVAL: "${OTEL_METRIC_EXPORT_INTERVAL:-2000}"
+  OTEL_METRIC_EXPORT_TIMEOUT: "${OTEL_METRIC_EXPORT_TIMEOUT:-2000}"
+  OTEL_INFERENCE_BUCKETS_SECONDS: "${OTEL_INFERENCE_BUCKETS_SECONDS:-0.25,0.5,1,2,5,10,20,45,90}"
+  TASK_SLO_SECONDS: "${TASK_SLO_SECONDS:-10}"
+
 x-pipeline: &pipeline
+  <<: *telemetry
   DATABASE_URL: "${COMPOSE_DATABASE_URL:-postgresql://postgres:postgres@postgres:5432/ai_patent_search}"
   LOG_LEVEL: "${LOG_LEVEL:-INFO}"
   RABBITMQ_URL: "${COMPOSE_RABBITMQ_URL:-amqp://patent:patent@rabbitmq:5672/}"
@@ -76,6 +94,7 @@ x-epo-importer: &epo-importer
   logging: *logging
   networks:
     - ai-patent-search-network
+    - default
 
 services:
   rabbitmq:
@@ -85,10 +104,11 @@ services:
       RABBITMQ_DEFAULT_USER: "${COMPOSE_RABBITMQ_USER:-patent}"
       RABBITMQ_DEFAULT_PASS: "${COMPOSE_RABBITMQ_PASSWORD:-patent}"
     ports:
-      - "127.0.0.1:5672:5672"
-      - "127.0.0.1:15672:15672"
+      - "127.0.0.1:${RABBITMQ_PORT:-5672}:5672"
+      - "127.0.0.1:${RABBITMQ_MANAGEMENT_PORT:-15672}:15672"
     volumes:
       - rabbitmq-data:/var/lib/rabbitmq
+      - ./observability/rabbitmq/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
     healthcheck:
       test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
       interval: 5s
@@ -97,11 +117,11 @@ services:
     logging: *logging
     networks:
       - ai-patent-search-network
+      - default
     restart: unless-stopped
 
   postgres:
     image: postgres:16-alpine
-    container_name: ai-patent-search-postgres
     environment:
       POSTGRES_USER: "${COMPOSE_POSTGRES_USER:-postgres}"
       POSTGRES_PASSWORD: "${COMPOSE_POSTGRES_PASSWORD:-postgres}"
@@ -109,7 +129,7 @@ services:
       TZ: Europe/Moscow
       PGTZ: Europe/Moscow
     ports:
-      - "127.0.0.1:5432:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - postgres-data:/var/lib/postgresql/data
     healthcheck:
@@ -152,9 +172,9 @@ services:
     build:
       <<: *radar-build
       target: api
-    container_name: ai-patent-search-app
     environment:
       <<: [*pipeline, *qdrant]
+      OTEL_SERVICE_NAME: patent-api
       PIPELINE_ENABLED: "${COMPOSE_PIPELINE_ENABLED:-true}"
       MLSERVER_URL: "${COMPOSE_MLSERVER_URL:-http://ml:8080}"
       SPECTER_MODEL_NAME: "${SPECTER_MODEL_NAME:-specter3-small}"
@@ -170,11 +190,12 @@ services:
       EPO_OPS_CONSUMER_SECRET: "${EPO_OPS_CONSUMER_SECRET:-}"
       EPO_REQUEST_INTERVAL_SECONDS: "${EPO_REQUEST_INTERVAL_SECONDS:-6}"
     ports:
-      - "8000:8000"
+      - "${APP_PORT:-8000}:8000"
     depends_on: *infrastructure
     logging: *logging
     networks:
       - ai-patent-search-network
+      - default
     deploy:
       resources:
         limits:
@@ -193,6 +214,7 @@ services:
     stop_grace_period: "${WORKER_STOP_GRACE_PERIOD:-90s}"
     environment:
       <<: [*pipeline, *qdrant, *s3, *mlflow]
+      OTEL_SERVICE_NAME: patent-worker
       WORKER_CONCURRENCY: "${WORKER_CONCURRENCY:-2}"
       WORKER_GRACEFUL_TIMEOUT: "${WORKER_GRACEFUL_TIMEOUT:-60}"
       EMBEDDING_CACHE_SIZE: "${EMBEDDING_CACHE_SIZE:-4096}"
@@ -211,12 +233,31 @@ services:
     logging: *logging
     networks:
       - ai-patent-search-network
+      - default
     volumes:
       - model-cache:/var/cache/patent-radar
       - ./models/bge-m3:/models/bge-m3:ro
       - ./scripts/work:/classifier:ro
       - *specter-model
     restart: unless-stopped
+
+  source:
+    build:
+      <<: *radar-build
+      target: source
+    profiles: ["source"]
+    init: true
+    command: ["/input/patents.jsonl"]
+    environment:
+      <<: *pipeline
+      OTEL_SERVICE_NAME: patent-source
+    depends_on: *infrastructure
+    logging: *logging
+    networks:
+      - ai-patent-search-network
+      - default
+    volumes:
+      - ./data/lab5:/input:ro
 
   scheduler:
     <<: *epo-importer
@@ -225,6 +266,7 @@ services:
     stop_grace_period: 90s
     environment:
       <<: *epo-environment
+      OTEL_SERVICE_NAME: patent-scheduler
       EPO_SYNC_HOUR: "${EPO_SYNC_HOUR:-3}"
       EPO_SYNC_MINUTE: "${EPO_SYNC_MINUTE:-15}"
       EPO_SYNC_TIMEZONE: "${EPO_SYNC_TIMEZONE:-Europe/Moscow}"

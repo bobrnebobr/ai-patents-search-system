@@ -1,0 +1,111 @@
+services:
+  alloy:
+    image: grafana/alloy:v1.11.3
+    profiles: [logs, observability]
+    command:
+      - run
+      - --disable-reporting
+      - --server.http.listen-addr=0.0.0.0:12345
+      - --storage.path=/var/lib/alloy
+      - /etc/alloy/config.alloy
+    environment:
+      OBS_PROJECT: "${COMPOSE_PROJECT_NAME}"
+      OBS_ENV: "${OBS_ENV:-lab}"
+      GOMEMLIMIT: 96MiB
+    volumes:
+      - ./alloy/config.alloy:/etc/alloy/config.alloy:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - alloy-data:/var/lib/alloy
+    mem_limit: 128m
+
+  loki:
+    image: grafana/loki:3.5.8
+    profiles: [logs, observability]
+    command: [-config.file=/etc/loki/loki.yaml]
+    environment:
+      GOMEMLIMIT: 200MiB
+    volumes:
+      - ./loki.yaml:/etc/loki/loki.yaml:ro
+      - loki-data:/loki
+    mem_limit: 256m
+    healthcheck:
+      test: [CMD, /busybox/wget, -q, -O, /dev/null, "http://127.0.0.1:3100/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  otel-collector:
+    image: otel/opentelemetry-collector:0.141.0
+    profiles: [traces, metrics, observability]
+    command: [--config=/etc/otelcol/lab.yaml]
+    environment:
+      GOMEMLIMIT: 112MiB
+    volumes:
+      - ./otel-collector.yaml:/etc/otelcol/lab.yaml:ro
+    mem_limit: 160m
+
+  tempo:
+    image: grafana/tempo:2.9.0
+    profiles: [traces, observability]
+    command: [-config.file=/etc/tempo/tempo.yaml]
+    environment:
+      GOMEMLIMIT: 240MiB
+    volumes:
+      - ./tempo.yaml:/etc/tempo/tempo.yaml:ro
+      - tempo-data:/var/tempo
+    mem_limit: 320m
+    healthcheck:
+      test: [CMD, /busybox/wget, -q, -O, /dev/null, "http://127.0.0.1:3200/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  prometheus:
+    image: prom/prometheus:v3.8.0
+    profiles: [metrics, observability]
+    command:
+      - --config.file=/etc/prometheus/lab.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=48h
+      - --web.enable-otlp-receiver
+    environment:
+      GOMEMLIMIT: 240MiB
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/lab.yml:ro
+      - prometheus-data:/prometheus
+    mem_limit: 320m
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, "http://127.0.0.1:9090/-/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  grafana:
+    image: grafana/grafana:12.3.1
+    profiles: [observability]
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: "${GRAFANA_ADMIN_PASSWORD:-admin}"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+      GOMEMLIMIT: 192MiB
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-3000}:3000"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    mem_limit: 256m
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, "http://127.0.0.1:3000/api/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+volumes:
+  alloy-data:
+  loki-data:
+  tempo-data:
+  prometheus-data:
+  grafana-data:

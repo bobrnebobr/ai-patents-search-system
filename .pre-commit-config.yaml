@@ -5,6 +5,11 @@ repos:
       - id: trailing-whitespace
       - id: end-of-file-fixer
       - id: check-yaml
+        exclude: ^observability/demo/compose\.yaml$
+      - id: check-yaml
+        name: Check Compose override YAML with custom tags
+        files: ^observability/demo/compose\.yaml$
+        args: ["--unsafe"]
       - id: check-toml
       - id: check-json
       - id: check-added-large-files
