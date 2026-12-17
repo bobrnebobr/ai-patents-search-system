@@ -265,6 +265,11 @@ class EpoClient:
         lifetime = float(payload.get("expires_in", 1200))
         self.refresh_at = monotonic() + max(lifetime - 60, lifetime / 2)
 
+    async def access_token(self, *, refresh: bool = False) -> str:
+        if refresh or monotonic() >= self.refresh_at:
+            await self._authorize()
+        return self.token
+
     async def _request_page(self, query: str, begin: int, end: int) -> httpx.Response:
         self.next_request = monotonic() + self.interval_seconds
         requested_range = f"{begin}-{end}"
@@ -300,8 +305,7 @@ class EpoClient:
         for attempt in range(MAX_RETRIES):
             try:
                 await asyncio.sleep(max(0, self.next_request - monotonic()))
-                if monotonic() >= self.refresh_at:
-                    await self._authorize()
+                await self.access_token()
                 try:
                     response = await self._request_page(query, begin, end)
                 except (httpx.ReadTimeout, httpx.RemoteProtocolError):
