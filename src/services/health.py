@@ -1,33 +1,62 @@
+import asyncio
 from time import perf_counter
+from typing import Protocol
 
-import asyncpg
+from src.config import Settings
+from src.repositories.health import PostgresHealthError, postgres_version
+from src.schemas.health import DependencyHealth, HealthResponse
 
-from src.schemas import DependencyHealth
+
+class BrokerReadiness(Protocol):
+    async def readiness_error(self) -> str | None: ...
 
 
-async def check_postgres(database_url: str) -> DependencyHealth:
-    started_at = perf_counter()
-    connection: asyncpg.Connection | None = None
+class HealthService:
+    def __init__(self, settings: Settings, broker: BrokerReadiness | None) -> None:
+        self._settings = settings
+        self._broker = broker
 
-    try:
-        connection = await asyncpg.connect(database_url, timeout=2)
-        version = await connection.fetchval("SHOW server_version")
-    except (asyncpg.PostgresError, OSError, TimeoutError) as error:
-        response_time_ms = round((perf_counter() - started_at) * 1000, 2)
+    async def postgres(self) -> HealthResponse:
+        return self._report({"postgres": await self._postgres()})
 
+    async def readiness(self) -> HealthResponse:
+        checks = {"postgres": self._postgres()}
+        if self._settings.pipeline_enabled:
+            checks["rabbitmq"] = self._rabbitmq()
+        dependencies = dict(zip(checks, await asyncio.gather(*checks.values()), strict=True))
+        return self._report(dependencies)
+
+    @staticmethod
+    def _report(dependencies: dict[str, DependencyHealth]) -> HealthResponse:
+        healthy = all(dependency.status == "ok" for dependency in dependencies.values())
+        return HealthResponse(status="ok" if healthy else "degraded", dependencies=dependencies)
+
+    async def _postgres(self) -> DependencyHealth:
+        started_at = perf_counter()
+        error = version = None
+        try:
+            version = await postgres_version(self._settings.database_url)
+        except PostgresHealthError as exc:
+            error = str(exc)
         return DependencyHealth(
-            status="error",
-            response_time_ms=response_time_ms,
-            error=type(error).__name__,
+            status="error" if error else "ok",
+            response_time_ms=round((perf_counter() - started_at) * 1000, 2),
+            version=version,
+            error=error,
         )
-    finally:
-        if connection is not None:
-            await connection.close()
 
-    response_time_ms = round((perf_counter() - started_at) * 1000, 2)
-
-    return DependencyHealth(
-        status="ok",
-        response_time_ms=response_time_ms,
-        version=str(version),
-    )
+    async def _rabbitmq(self) -> DependencyHealth:
+        started_at = perf_counter()
+        try:
+            error = (
+                "BrokerUnavailable"
+                if self._broker is None
+                else await self._broker.readiness_error()
+            )
+        except OSError:
+            error = "BrokerUnavailable"
+        return DependencyHealth(
+            status="error" if error else "ok",
+            response_time_ms=round((perf_counter() - started_at) * 1000, 2),
+            error=error,
+        )

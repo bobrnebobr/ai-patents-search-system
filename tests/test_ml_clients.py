@@ -1,99 +1,162 @@
-import asyncio
 import json
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import httpx
 import pytest
 from litestar.testing import TestClient
-from qdrant_client import AsyncQdrantClient
-from qdrant_client.http import models
+from pydantic import ValidationError
+from qdrant_client import AsyncQdrantClient, models
 from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedResponse
 
 from src.app import create_app
-from src.clients.errors import UpstreamError
-from src.clients.mlserver import MLServerClient, PatentClassifierClient
+from src.clients.errors import (
+    UpstreamBadResponseError,
+    UpstreamError,
+    UpstreamTimeoutError,
+    UpstreamUnavailableError,
+)
+from src.clients.mlserver import EttinRerankerClient, SpecterEncoderClient
 from src.clients.qdrant import PatentSearchClient
 from src.config import Settings
-from src.schemas import PatentClassification, PatentMatch
-from src.services.ml import PatentSearchService
+from src.schemas.indexing import SPECTER_DIMENSION, specter_collection_metadata
+from src.schemas.search import PatentMatch
+from src.services.search import PatentSearchService
 
 
-def test_encoder_request_and_vector() -> None:
+def valid_output(name: str, dimensions: list[int], data: list[float]) -> dict:
+    return {"name": name, "datatype": "FP32", "shape": dimensions, "data": data}
+
+
+def valid_patents() -> list[PatentMatch]:
+    return [
+        PatentMatch(publication_id="EP1", title="First", abstract="A", score=0.9),
+        PatentMatch(publication_id="EP2", title="Second", abstract="B", score=0.8),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_specter_request_and_vector() -> None:
+    vector = [0.125] * SPECTER_DIMENSION
+
     def respond(request: httpx.Request) -> httpx.Response:
-        assert request.url.path == "/v2/models/patent-bi-encoder/infer"
-        assert b"Battery recycling" in request.content
-        return httpx.Response(200, json={"outputs": [{"shape": [1, 1024], "data": [0.1] * 1024}]})
+        assert request.url.path == "/v2/models/specter3-small/infer"
+        assert json.loads(request.content) == {
+            "inputs": [
+                {"name": "text", "datatype": "BYTES", "shape": [1], "data": ["Battery recycling"]}
+            ]
+        }
+        return httpx.Response(
+            200, json={"outputs": [valid_output("embeddings", [1, SPECTER_DIMENSION], vector)]}
+        )
 
-    async def run() -> None:
-        async with httpx.AsyncClient(
-            base_url="http://ml:8080", transport=httpx.MockTransport(respond)
-        ) as http:
-            vector = await MLServerClient(http, "patent-bi-encoder").encode("Battery recycling")
-        assert vector == [0.1] * 1024
-
-    asyncio.run(run())
+    async with httpx.AsyncClient(
+        base_url="http://ml:8080", transport=httpx.MockTransport(respond)
+    ) as http:
+        assert (
+            await SpecterEncoderClient(http, "specter3-small").encode("Battery recycling") == vector
+        )
 
 
+@pytest.mark.asyncio
+async def test_ettin_request_and_raw_scores() -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v2/models/ettin-reranker-32m/infer"
+        assert json.loads(request.content) == {
+            "inputs": [
+                {"name": "query", "datatype": "BYTES", "shape": [2], "data": ["Solar", "Solar"]},
+                {"name": "title", "datatype": "BYTES", "shape": [2], "data": ["First", "Second"]},
+                {"name": "abstract", "datatype": "BYTES", "shape": [2], "data": ["A", "B"]},
+            ]
+        }
+        return httpx.Response(200, json={"outputs": [valid_output("scores", [2], [-7.5, 2.0])]})
+
+    async with httpx.AsyncClient(
+        base_url="http://ml:8080", transport=httpx.MockTransport(respond)
+    ) as http:
+        assert await EttinRerankerClient(http, "ettin-reranker-32m").rerank(
+            "Solar", valid_patents()
+        ) == [-7.5, 2.0]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("error", "expected_status"),
-    [(httpx.ReadTimeout("private"), 504), (httpx.ConnectError("private"), 503)],
+    ("error", "expected_type"),
+    [
+        (httpx.ReadTimeout("private"), UpstreamTimeoutError),
+        (httpx.ConnectError("private"), UpstreamUnavailableError),
+    ],
 )
-def test_encoder_transport_errors(error: httpx.RequestError, expected_status: int) -> None:
+async def test_mlserver_transport_errors(error: Exception, expected_type: type[UpstreamError]):
     def respond(request: httpx.Request) -> httpx.Response:
         raise error
 
-    async def run() -> None:
-        async with httpx.AsyncClient(
-            base_url="http://ml:8080", transport=httpx.MockTransport(respond)
-        ) as http:
-            with pytest.raises(UpstreamError) as caught:
-                await MLServerClient(http, "encoder").encode("query")
-        assert caught.value.status_code == expected_status
-        assert "private" not in str(caught.value)
-
-    asyncio.run(run())
+    async with httpx.AsyncClient(
+        base_url="http://ml:8080", transport=httpx.MockTransport(respond)
+    ) as http:
+        with pytest.raises(expected_type) as caught:
+            await SpecterEncoderClient(http, "specter").encode("query")
+    assert "private" not in str(caught.value)
 
 
-@pytest.mark.parametrize("status", [404, 500, 503])
-def test_encoder_http_errors(status: int) -> None:
-    async def run() -> None:
-        async with httpx.AsyncClient(
-            base_url="http://ml:8080",
-            transport=httpx.MockTransport(lambda request: httpx.Response(status)),
-        ) as http:
-            with pytest.raises(UpstreamError) as caught:
-                await MLServerClient(http, "encoder").encode("query")
-        assert caught.value.status_code == (502 if status == 500 else 503)
-
-    asyncio.run(run())
-
-
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "payload",
+    ("status", "error"),
     [
-        {},
-        {"outputs": []},
-        {"outputs": [{"shape": [1, 2], "data": [1, 2]}]},
-        {"outputs": [{"shape": [1, 1024], "data": [1]}]},
-        {"outputs": [{"shape": [1, 1024], "data": ["nan"] * 1024}]},
+        (404, UpstreamUnavailableError),
+        (503, UpstreamUnavailableError),
+        (500, UpstreamBadResponseError),
     ],
 )
-def test_encoder_invalid_response(payload: dict) -> None:
-    async def run() -> None:
-        async with httpx.AsyncClient(
-            base_url="http://ml:8080",
-            transport=httpx.MockTransport(lambda request: httpx.Response(200, json=payload)),
-        ) as http:
-            with pytest.raises(UpstreamError) as caught:
-                await MLServerClient(http, "encoder").encode("query")
-        assert caught.value.status_code == 502
-
-    asyncio.run(run())
+async def test_mlserver_http_errors(status: int, error: type[UpstreamError]) -> None:
+    async with httpx.AsyncClient(
+        base_url="http://ml:8080",
+        transport=httpx.MockTransport(lambda request: httpx.Response(status)),
+    ) as http:
+        with pytest.raises(error):
+            await EttinRerankerClient(http, "ettin").rerank("query", valid_patents())
 
 
-def test_qdrant_search_maps_payload() -> None:
-    sdk = AsyncMock(spec=AsyncQdrantClient)
-    sdk.query_points.return_value = models.QueryResponse(
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("name", "shape", "data"),
+    [
+        ("other", [1, 640], [0.1] * 640),
+        ("embeddings", [640], [0.1] * 640),
+        ("embeddings", [1, 640], [0.1]),
+        ("embeddings", [1, 640], ["0.1"] * 640),
+        ("scores", [1, 2], [1.0, 2.0]),
+        ("scores", [2], [1.0]),
+        ("scores", [2], [True, 1.0]),
+        ("scores", [2], [float("inf"), 1.0]),
+    ],
+)
+async def test_mlserver_rejects_malformed_tensors(name: str, shape: list[int], data: list) -> None:
+    body = json.dumps({"outputs": [valid_output(name, shape, data)]})
+    async with httpx.AsyncClient(
+        base_url="http://ml:8080",
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, content=body)),
+    ) as http:
+        with pytest.raises(UpstreamBadResponseError):
+            if name == "scores":
+                await EttinRerankerClient(http, "ettin").rerank("query", valid_patents())
+            else:
+                await SpecterEncoderClient(http, "specter").encode("query")
+
+
+@pytest.fixture
+def sdk() -> AsyncMock:
+    client = AsyncMock(spec=AsyncQdrantClient)
+    client.get_collection.return_value = SimpleNamespace(
+        config=SimpleNamespace(
+            params=SimpleNamespace(
+                vectors=models.VectorParams(size=SPECTER_DIMENSION, distance=models.Distance.COSINE)
+            ),
+            metadata=specter_collection_metadata(uuid4(), "UPLOADED"),
+        )
+    )
+    client.query_points.return_value = SimpleNamespace(
         points=[
             models.ScoredPoint(
                 id=1,
@@ -103,188 +166,204 @@ def test_qdrant_search_maps_payload() -> None:
             )
         ]
     )
-    result = asyncio.run(PatentSearchClient(sdk, "patents").search([0.1] * 1024, 5))
+    return client
+
+
+@pytest.mark.asyncio
+async def test_qdrant_checks_provenance_and_maps_payload(sdk: AsyncMock) -> None:
+    vector = [0.1] * SPECTER_DIMENSION
+    result = await PatentSearchClient(sdk, "patents", timeout=5).search(vector, 5)
     assert result[0].publication_id == "EP123"
     assert result[0].score == 0.8
+    sdk.get_collection.assert_awaited_once_with("patents")
     sdk.query_points.assert_awaited_once_with(
         collection_name="patents",
-        query=[0.1] * 1024,
+        query=vector,
         limit=5,
         with_payload=True,
         with_vectors=False,
-        timeout=300,
+        timeout=5,
     )
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("error", "status"),
+    ("key", "value"),
     [
-        (ResponseHandlingException(httpx.ReadTimeout("private")), 504),
-        (ResponseHandlingException(httpx.ConnectError("private")), 503),
-        (UnexpectedResponse(403, "Forbidden", b"private", httpx.Headers()), 503),
-        (UnexpectedResponse(504, "Timeout", b"private", httpx.Headers()), 504),
+        ("model_id", "BAAI/bge-m3"),
+        ("model_revision", "old"),
+        ("embedding_run_id", "not-a-uuid"),
+        ("embedding_dimension", 1024),
+        ("import_status", "IMPORTING"),
+        ("document_format", "old"),
     ],
 )
-def test_qdrant_errors(error: Exception, status: int) -> None:
-    sdk = AsyncMock(spec=AsyncQdrantClient)
-    sdk.query_points.side_effect = error
-    with pytest.raises(UpstreamError) as caught:
-        asyncio.run(PatentSearchClient(sdk, "patents").search([0.1], 1))
-    assert caught.value.status_code == status
+async def test_qdrant_rejects_incompatible_provenance(sdk: AsyncMock, key: str, value: str) -> None:
+    sdk.get_collection.return_value.config.metadata[key] = value
+    with pytest.raises(UpstreamUnavailableError, match="incompatible SPECTER3 provenance"):
+        await PatentSearchClient(sdk, "patents").search([0.1], 1)
+    sdk.query_points.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "error", "expected_type"),
+    [
+        (
+            "get_collection",
+            ResponseHandlingException(httpx.ReadTimeout("private")),
+            UpstreamTimeoutError,
+        ),
+        (
+            "query_points",
+            ResponseHandlingException(httpx.ConnectError("private")),
+            UpstreamUnavailableError,
+        ),
+        (
+            "get_collection",
+            UnexpectedResponse(403, "Forbidden", b"private", httpx.Headers()),
+            UpstreamUnavailableError,
+        ),
+        (
+            "query_points",
+            UnexpectedResponse(504, "Timeout", b"private", httpx.Headers()),
+            UpstreamTimeoutError,
+        ),
+    ],
+)
+async def test_qdrant_errors(
+    sdk: AsyncMock, method: str, error: Exception, expected_type: type[UpstreamError]
+) -> None:
+    getattr(sdk, method).side_effect = error
+    with pytest.raises(expected_type) as caught:
+        await PatentSearchClient(sdk, "patents").search([0.1], 1)
     assert "private" not in str(caught.value)
 
 
-def test_qdrant_invalid_payload() -> None:
-    sdk = AsyncMock(spec=AsyncQdrantClient)
-    sdk.query_points.return_value = models.QueryResponse(
-        points=[models.ScoredPoint(id=1, version=1, score=0.8, payload={})]
-    )
-    with pytest.raises(UpstreamError) as caught:
-        asyncio.run(PatentSearchClient(sdk, "patents").search([0.1], 1))
-    assert caught.value.status_code == 502
+@pytest.mark.asyncio
+async def test_qdrant_rejects_invalid_payload(sdk: AsyncMock) -> None:
+    sdk.query_points.return_value.points[0].payload = {}
+    with pytest.raises(UpstreamBadResponseError):
+        await PatentSearchClient(sdk, "patents").search([0.1], 1)
 
 
-def test_qdrant_requires_collection() -> None:
-    sdk = AsyncMock(spec=AsyncQdrantClient)
-    with pytest.raises(UpstreamError) as caught:
-        asyncio.run(PatentSearchClient(sdk, "").search([0.1], 1))
-    assert caught.value.status_code == 503
-    sdk.query_points.assert_not_called()
-
-
-def test_search_service() -> None:
-    encoder = AsyncMock(spec=MLServerClient)
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("limit", "candidates"), [(1, 30), (100, 100)])
+async def test_search_does_not_rerank_empty_candidates(limit: int, candidates: int) -> None:
+    encoder = AsyncMock(spec=SpecterEncoderClient)
     search = AsyncMock(spec=PatentSearchClient)
-    classifier = AsyncMock(spec=PatentClassifierClient)
+    reranker = AsyncMock(spec=EttinRerankerClient)
     encoder.encode.return_value = [0.1]
-    encoder.encode_batch.return_value = [[0.2]]
-    classifier.classify.return_value = [PatentClassification(label="relevant", score=0.9)]
-    search.search.return_value = [
-        PatentMatch(publication_id="EP123", title="Battery", abstract="Recycling", score=0.8)
-    ]
-    result = asyncio.run(PatentSearchService(encoder, search, classifier).search("query", 5))
-    encoder.encode.assert_awaited_once_with("query")
-    search.search.assert_awaited_once_with([0.1], 5)
-    encoder.encode_batch.assert_awaited_once_with(["Battery. Recycling"])
-    classifier.classify.assert_awaited_once_with([0.1], [[0.2]])
-    assert result.patents[0].publication_id == "EP123"
-    assert result.patents[0].score == 0.8
-    assert result.patents[0].relevance_label == "relevant"
-    assert result.patents[0].relevance_score == 0.9
-
-
-def test_empty_search_skips_classification() -> None:
-    encoder = AsyncMock(spec=MLServerClient)
-    search = AsyncMock(spec=PatentSearchClient)
-    classifier = AsyncMock(spec=PatentClassifierClient)
     search.search.return_value = []
-    result = asyncio.run(PatentSearchService(encoder, search, classifier).search("query", 5))
-    assert result.patents == []
-    encoder.encode_batch.assert_not_awaited()
-    classifier.classify.assert_not_awaited()
+    service = PatentSearchService(encoder, search, reranker)
+
+    assert (await service.search("Battery recycling", limit)).patents == []
+
+    search.search.assert_awaited_once_with([0.1], candidates)
+    reranker.rerank.assert_not_awaited()
 
 
-def test_encoder_batches_candidate_texts() -> None:
-    sizes = []
-
-    def respond(request: httpx.Request) -> httpx.Response:
-        payload = json.loads(request.content)
-        texts = payload["inputs"][0]["data"]
-        sizes.append(len(texts))
-        return httpx.Response(
-            200,
-            json={"outputs": [{"shape": [len(texts), 1024], "data": [0.1] * (1024 * len(texts))}]},
-        )
-
-    async def run() -> None:
-        async with httpx.AsyncClient(
-            base_url="http://ml:8080", transport=httpx.MockTransport(respond)
-        ) as http:
-            encoder = MLServerClient(http, "encoder", batch_size=2)
-            assert await encoder.encode_batch([]) == []
-            vectors = await encoder.encode_batch(["one", "two", "three"])
-        assert len(vectors) == 3
-        assert all(len(vector) == 1024 for vector in vectors)
-
-    asyncio.run(run())
-    assert sizes == [2, 1]
-
-
-def test_classifier_request_and_predictions() -> None:
-    def respond(request: httpx.Request) -> httpx.Response:
-        assert request.url.path == "/v2/models/patent-classifier/infer"
-        payload = json.loads(request.content)["inputs"][0]
-        assert payload["name"] == "embeddings"
-        assert payload["datatype"] == "FP32"
-        assert payload["shape"] == [2, 2048]
-        assert payload["data"] == [0.1] * 1024 + [0.2] * 1024 + [0.1] * 1024 + [0.3] * 1024
-        return httpx.Response(
-            200,
-            json={
-                "outputs": [
-                    {"name": "label", "shape": [2, 1], "data": ["relevant", "not_relevant"]},
-                    {"name": "p_relevant", "shape": [2, 1], "data": [0.7, 0.1]},
-                ]
-            },
-        )
-
-    async def run() -> None:
-        async with httpx.AsyncClient(
-            base_url="http://ml:8080", transport=httpx.MockTransport(respond)
-        ) as http:
-            classifier = PatentClassifierClient(http, "patent-classifier")
-            assert await classifier.classify([0.1] * 1024, []) == []
-            result = await classifier.classify([0.1] * 1024, [[0.2] * 1024, [0.3] * 1024])
-        assert result == [
-            PatentClassification(label="relevant", score=0.7),
-            PatentClassification(label="not_relevant", score=0.1),
-        ]
-
-    asyncio.run(run())
-
-
-@pytest.mark.parametrize(
-    ("label", "score", "shape"),
-    [
-        ("unknown", 0.5, [1, 1]),
-        ("relevant", 1.5, [1, 1]),
-        ("relevant", 0.5, [2, 1]),
-    ],
-)
-def test_classifier_rejects_invalid_response(label: str, score: float, shape: list[int]) -> None:
-    async def run() -> None:
-        async with httpx.AsyncClient(
-            base_url="http://ml:8080",
-            transport=httpx.MockTransport(
-                lambda request: httpx.Response(
-                    200,
-                    json={
-                        "outputs": [
-                            {"name": "label", "shape": shape, "data": [label]},
-                            {"name": "p_relevant", "shape": shape, "data": [score]},
-                        ]
-                    },
-                )
-            ),
-        ) as http:
-            with pytest.raises(UpstreamError) as caught:
-                await PatentClassifierClient(http, "classifier").classify(
-                    [0.1] * 1024, [[0.2] * 1024]
-                )
-        assert caught.value.status_code == 502
-
-    asyncio.run(run())
-
-
-def test_clients_are_shared_and_closed() -> None:
-    app = create_app(settings=Settings(_env_file=None))
+def test_clients_are_shared_and_closed_and_use_new_configuration() -> None:
+    settings = Settings(
+        _env_file=None, specter_model_name="specter-test", reranker_model_name="ettin-test"
+    )
+    app = create_app(settings=settings)
     with TestClient(app=app) as client:
-        http = app.state.encoder_client.http
         encoder = app.state.encoder_client
-        classifier = app.state.classifier_client
-        assert classifier.http is http
+        reranker = app.state.reranker_client
+        http = encoder.http
+        assert reranker.http is http
+        assert encoder.model_name == "specter-test"
+        assert reranker.model_name == "ettin-test"
+        assert app.state.patent_search_client.collection == "patents_specter3_small_v1"
         assert not http.is_closed
         assert client.get("/healthz").status_code == 200
         assert app.state.encoder_client is encoder
-        assert app.state.classifier_client is classifier
+        assert app.state.reranker_client is reranker
     assert http.is_closed
+
+
+def test_new_environment_ignores_legacy_model_settings(monkeypatch) -> None:
+    monkeypatch.setenv("ENCODER_MODEL_NAME", "legacy")
+    monkeypatch.setenv("CLASSIFIER_MODEL_NAME", "legacy")
+    monkeypatch.setenv("SPECTER_COLLECTION", "new_patents")
+    monkeypatch.setenv("RERANK_CANDIDATES", "45")
+    settings = Settings(_env_file=None)
+    assert settings.specter_model_name == "specter3-small"
+    assert settings.reranker_model_name == "ettin-reranker-32m"
+    assert settings.specter_collection == "new_patents"
+    assert settings.rerank_candidates == 45
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"specter_collection": " "},
+        {"specter_collection": "same", "qdrant_collection": "same"},
+        {"rerank_candidates": 0},
+        {"rerank_candidates": 101},
+    ],
+)
+def test_settings_reject_invalid_search_configuration(values: dict) -> None:
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, **values)
+
+
+@pytest.mark.asyncio
+async def test_search_pipeline_with_local_qdrant_and_model_endpoints() -> None:
+    collection = "test_specter"
+    query = "Battery recycling"
+    vector = [1.0, *([0.0] * (SPECTER_DIMENSION - 1))]
+    candidate_vector = [0.8, 0.6, *([0.0] * (SPECTER_DIMENSION - 2))]
+    requests: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request.url.path)
+        if request.url.path == "/v2/models/specter3-small/infer":
+            output = valid_output("embeddings", [1, SPECTER_DIMENSION], vector)
+        else:
+            assert request.url.path == "/v2/models/ettin-reranker-32m/infer"
+            assert json.loads(request.content)["inputs"][1]["data"] == ["Battery", "Materials"]
+            output = valid_output("scores", [2], [-3.0, 4.0])
+        return httpx.Response(200, json={"outputs": [output]})
+
+    sdk = AsyncQdrantClient(":memory:")
+    try:
+        await sdk.create_collection(
+            collection,
+            vectors_config=models.VectorParams(
+                size=SPECTER_DIMENSION, distance=models.Distance.COSINE
+            ),
+            metadata=specter_collection_metadata(uuid4(), "UPLOADED"),
+        )
+        await sdk.upsert(
+            collection,
+            points=[
+                models.PointStruct(
+                    id=1,
+                    vector=vector,
+                    payload={"publication_id": "EP1", "title": "Battery", "abstract": "Recycling"},
+                ),
+                models.PointStruct(
+                    id=2,
+                    vector=candidate_vector,
+                    payload={"publication_id": "EP2", "title": "Materials", "abstract": "Recovery"},
+                ),
+            ],
+        )
+        async with httpx.AsyncClient(
+            base_url="http://ml:8080", transport=httpx.MockTransport(respond)
+        ) as http:
+            service = PatentSearchService(
+                SpecterEncoderClient(http, "specter3-small"),
+                PatentSearchClient(sdk, collection),
+                EttinRerankerClient(http, "ettin-reranker-32m"),
+            )
+            result = await service.search(query, limit=1)
+    finally:
+        await sdk.close()
+
+    assert requests == ["/v2/models/specter3-small/infer", "/v2/models/ettin-reranker-32m/infer"]
+    assert [patent.publication_id for patent in result.patents] == ["EP2"]
+    assert result.patents[0].score == pytest.approx(0.8)
+    assert result.patents[0].rerank_score == 4.0

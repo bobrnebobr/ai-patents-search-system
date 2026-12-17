@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-"""Upload a local dataset to an S3-compatible RustFS bucket and verify its size."""
-
 from __future__ import annotations
 
 import argparse
@@ -8,14 +6,21 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
 from dotenv import load_dotenv
 
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from src.config import Settings  # noqa: E402
+
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Upload a dataset file to RustFS.")
+    parser = argparse.ArgumentParser(description="Upload a dataset file to S3.")
     parser.add_argument(
         "--file",
         type=Path,
@@ -28,13 +33,6 @@ def parse_args() -> argparse.Namespace:
         help="Object key inside the target bucket",
     )
     return parser.parse_args()
-
-
-def require_env(name: str, default: str | None = None) -> str:
-    value = os.getenv(name, default)
-    if not value:
-        raise SystemExit(f"Missing required environment variable: {name}")
-    return value
 
 
 def run_mc(arguments: list[str], environment: dict[str, str], *, capture: bool = False) -> str:
@@ -52,10 +50,10 @@ def remote_size(target: str, environment: dict[str, str]) -> int:
     output = run_mc(["stat", "--json", target], environment, capture=True)
     responses = [json.loads(line) for line in output.splitlines() if line.strip()]
     if not responses:
-        raise RuntimeError(f"RustFS returned no metadata for {target}")
+        raise RuntimeError(f"S3 returned no metadata for {target}")
     size = responses[-1].get("size")
     if not isinstance(size, int):
-        raise RuntimeError(f"RustFS metadata does not contain an integer size for {target}")
+        raise RuntimeError(f"S3 metadata does not contain an integer size for {target}")
     return size
 
 
@@ -67,17 +65,20 @@ def upload(file_path: Path, object_key: str) -> str:
     if file_path.stat().st_size == 0:
         raise SystemExit(f"Dataset file is empty: {file_path}")
 
-    endpoint = require_env("RUSTFS_ENDPOINT")
-    access_key = require_env("RUSTFS_ACCESS_KEY")
-    secret_key = require_env("RUSTFS_SECRET_KEY")
-    bucket = require_env("RUSTFS_BUCKET", "datasets")
+    settings = Settings(_env_file=None)
+    endpoint = settings.s3_endpoint
+    access_key = settings.s3_access_key.get_secret_value()
+    secret_key = settings.s3_secret_key.get_secret_value()
+    bucket = settings.s3_bucket if "s3_bucket" in settings.model_fields_set else "datasets"
+    if not all((endpoint, access_key, secret_key, bucket)):
+        raise SystemExit("Set S3_ENDPOINT, S3_ACCESS_KEY, S3_SECRET_KEY and S3_BUCKET")
     normalized_key = object_key.strip("/")
     if not normalized_key:
         raise SystemExit("--object-key must not be empty")
 
-    alias = "rustfs-upload"
+    alias = "s3-upload"
     target = f"{alias}/{bucket}/{normalized_key}"
-    with tempfile.TemporaryDirectory(prefix="rustfs-mc-") as config_dir:
+    with tempfile.TemporaryDirectory(prefix="s3-mc-") as config_dir:
         environment = os.environ.copy()
         environment["MC_CONFIG_DIR"] = config_dir
         run_mc(
@@ -114,7 +115,7 @@ def upload(file_path: Path, object_key: str) -> str:
     local_size = file_path.stat().st_size
     if uploaded_size != local_size:
         raise RuntimeError(
-            f"Upload size mismatch: local={local_size} bytes, RustFS={uploaded_size} bytes"
+            f"Upload size mismatch: local={local_size} bytes, S3={uploaded_size} bytes"
         )
     return f"s3://{bucket}/{normalized_key}"
 

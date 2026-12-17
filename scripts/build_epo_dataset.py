@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-"""Combine raw EPO OPS XML pages into a deduplicated JSONL dataset."""
-
 from __future__ import annotations
 
 import argparse

@@ -5,14 +5,20 @@ from litestar import Litestar
 from litestar.di import Provide
 from litestar.testing import TestClient
 
+from src.api.exception_handlers import EXCEPTION_HANDLERS
 from src.api.ml import MLController
 from src.app import create_app
-from src.clients.errors import UpstreamError
-from src.clients.mlserver import MLServerClient, PatentClassifierClient
+from src.clients.errors import (
+    UpstreamBadResponseError,
+    UpstreamError,
+    UpstreamTimeoutError,
+    UpstreamUnavailableError,
+)
+from src.clients.mlserver import EttinRerankerClient, SpecterEncoderClient
 from src.clients.qdrant import PatentSearchClient
 from src.config import Settings
-from src.schemas import PatentClassification, PatentMatch, PatentSearchResponse
-from src.services.ml import PatentSearchService
+from src.schemas import PatentMatch, PatentSearchResponse
+from src.services.search import PatentSearchService
 
 
 def test_patent_search_uses_injected_service() -> None:
@@ -33,21 +39,19 @@ def test_patent_search_uses_injected_service() -> None:
     service.search.assert_awaited_once_with("Battery recycling", 10)
 
 
-def test_patent_search_returns_classification_without_filtering_or_reordering() -> None:
-    encoder = AsyncMock(spec=MLServerClient)
+def test_patent_search_orders_by_raw_score_and_preserves_cosine_and_ties() -> None:
+    encoder = AsyncMock(spec=SpecterEncoderClient)
     search = AsyncMock(spec=PatentSearchClient)
-    classifier = AsyncMock(spec=PatentClassifierClient)
+    reranker = AsyncMock(spec=EttinRerankerClient)
     encoder.encode.return_value = [0.1]
-    encoder.encode_batch.return_value = [[0.2], [0.3]]
-    search.search.return_value = [
-        PatentMatch(publication_id="EP1", title="First", abstract="Text", score=0.8),
-        PatentMatch(publication_id="EP2", title="Second", abstract="Text", score=0.7),
+    matches = [
+        PatentMatch(publication_id="EP1", title="First", abstract="A", score=0.9),
+        PatentMatch(publication_id="EP2", title="Second", abstract="B", score=0.8),
+        PatentMatch(publication_id="EP3", title="Third", abstract="C", score=0.7),
     ]
-    classifier.classify.return_value = [
-        PatentClassification(label="not_relevant", score=0.1),
-        PatentClassification(label="relevant", score=0.9),
-    ]
-    service = PatentSearchService(encoder, search, classifier)
+    search.search.return_value = matches
+    reranker.rerank.return_value = [-7.0, 3.0, 3.0]
+    service = PatentSearchService(encoder, search, reranker, rerank_candidates=35)
     app = Litestar(
         route_handlers=[MLController],
         dependencies={"patent_search_service": Provide(lambda: service, sync_to_thread=False)},
@@ -58,18 +62,26 @@ def test_patent_search_returns_classification_without_filtering_or_reordering() 
         )
     assert response.status_code == 200
     patents = response.json()["patents"]
-    assert [patent["publication_id"] for patent in patents] == ["EP1", "EP2"]
+    assert [patent["publication_id"] for patent in patents] == ["EP2", "EP3"]
     assert [patent["score"] for patent in patents] == [0.8, 0.7]
-    assert [patent["relevance_label"] for patent in patents] == ["not_relevant", "relevant"]
-    assert [patent["relevance_score"] for patent in patents] == [0.1, 0.9]
-    encoder.encode_batch.assert_awaited_once_with(["First. Text", "Second. Text"])
+    assert [patent["rerank_score"] for patent in patents] == [3.0, 3.0]
+    assert [patent["relevance_label"] for patent in patents] == [None, None]
+    assert [patent["relevance_score"] for patent in patents] == [None, None]
+    search.search.assert_awaited_once_with([0.1], 35)
+    reranker.rerank.assert_awaited_once_with("Battery recycling", matches)
 
 
-@pytest.mark.parametrize("status", [502, 503, 504])
-def test_patent_search_handles_upstream_errors(status: int) -> None:
+@pytest.mark.parametrize(
+    ("error_type", "status"),
+    [(UpstreamBadResponseError, 502), (UpstreamUnavailableError, 503), (UpstreamTimeoutError, 504)],
+)
+def test_patent_search_handles_upstream_errors(
+    error_type: type[UpstreamError], status: int
+) -> None:
     service = AsyncMock(spec=PatentSearchService)
-    service.search.side_effect = UpstreamError("External service failed", status)
+    service.search.side_effect = error_type("External service failed")
     app = Litestar(
+        exception_handlers=EXCEPTION_HANDLERS,
         route_handlers=[MLController],
         dependencies={"patent_search_service": Provide(lambda: service, sync_to_thread=False)},
     )
@@ -96,3 +108,12 @@ def test_patent_search_validates_input(payload: dict) -> None:
         response = client.post("/api/v1/ml/patent-search/process", json=payload)
 
     assert response.status_code == 400
+
+
+def test_patent_search_describes_its_english_contract() -> None:
+    app = create_app(settings=Settings(_env_file=None))
+    with TestClient(app=app) as client:
+        schema = client.get("/schema/openapi.json").json()
+
+    route = schema["paths"]["/api/v1/ml/patent-search/process"]["post"]
+    assert "English-only" in route["description"]

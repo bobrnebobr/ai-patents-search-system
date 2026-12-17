@@ -3,11 +3,15 @@ name = "ai-patent-radar"
 version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
+    "alembic>=1.14,<2",
+    "APScheduler>=3.11,<4",
     "asyncpg>=0.31.0",
     "boto3>=1.43.107",
     "boto3-stubs~=1.43.107",
-    "ipykernel>=7.4.0",
+    "faststream[cli,rabbit]>=0.6,<0.7",
+    "filelock",
     "httpx>=0.28.1",
+    "ipykernel>=7.4.0",
     "litestar>=2.24.0",
     "loguru>=0.7.3",
     "mlflow>=3.16.1",
@@ -18,18 +22,46 @@ dependencies = [
     "python-dotenv>=1.2.3",
     "qdrant-client>=1.19.1",
     "sentence-transformers>=6.1.0",
+    "sqlalchemy[asyncio]>=2,<3",
+    "torch>=2",
+    "tzdata",
     "uvicorn[standard]>=0.53.0",
 ]
 
 [dependency-groups]
-backend = [
+pipeline = [
     "asyncpg>=0.31.0",
-    "httpx>=0.28.1",
-    "litestar>=2.24.0",
+    "faststream[rabbit]>=0.6,<0.7",
     "loguru>=0.7.3",
     "pydantic-settings>=2.15.0",
+]
+backend = [
+    { include-group = "pipeline" },
+    "alembic>=1.14,<2",
+    "httpx>=0.28.1",
+    "litestar>=2.24.0",
     "qdrant-client>=1.19.1",
+    "sqlalchemy[asyncio]>=2,<3",
     "uvicorn[standard]>=0.53.0",
+]
+importer = [
+    { include-group = "pipeline" },
+    "APScheduler>=3.11,<4",
+    "boto3>=1.43.107",
+    "httpx>=0.28.1",
+    "tzdata",
+]
+worker = [
+    { include-group = "pipeline" },
+    "boto3>=1.43.107",
+    "faststream[cli]>=0.6,<0.7",
+    "filelock",
+    "mlflow>=3.16.1",
+    "numpy",
+    "pandas>=3.0.6",
+    "qdrant-client>=1.19.1",
+    "sentence-transformers>=6.1.0",
+    "torch>=2",
 ]
 dev = [
     "duckdb>=1.5.6",
@@ -39,15 +71,32 @@ dev = [
     "jupyterlab>=4.6.4",
     "matplotlib>=3.11.2",
     "pre-commit>=4.6.2",
+    "psutil>=7,<8",
     "pytest>=9.1.1",
+    "pytest-asyncio>=1,<2",
     "pytest-cov>=7.1.0",
     "ruff>=0.16.8",
     "seaborn>=0.13.2",
-    "testcontainers[postgres,qdrant]>=4.15.0",
+    "testcontainers[postgres,qdrant,rabbitmq]>=4.15.0,<5",
 ]
 evaluation = [
     "laya==0.4.8",
 ]
+inference = [
+    "mlserver==1.7.1",
+    "numpy>=2.5.3",
+    "sentence-transformers>=6.1.0",
+    "torch>=2",
+    "transformers==5.19.0",
+]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
 
 [tool.ruff]
 target-version = "py312"

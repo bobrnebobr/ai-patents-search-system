@@ -1,5 +1,3 @@
-"""Freeze an assistant-authored diagnostic benchmark using real corpus abstracts."""
-
 import argparse
 import hashlib
 import json
@@ -89,7 +87,9 @@ def build(
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description="Freeze an assistant-authored diagnostic benchmark using real corpus abstracts."
+    )
     parser.add_argument("--cases", type=Path, default=DESTINATION / "cases.json")
     parser.add_argument("--output", type=Path, default=DESTINATION)
     parser.add_argument("--name", default="patent-relevance-diagnostic-v1")

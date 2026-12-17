@@ -7,10 +7,12 @@ from litestar.datastructures import State
 from litestar.di import NamedDependency, Provide
 from qdrant_client import AsyncQdrantClient
 
-from src.clients.mlserver import MLServerClient, PatentClassifierClient
+from src.clients.mlserver import EttinRerankerClient, SpecterEncoderClient
 from src.clients.qdrant import PatentSearchClient
 from src.config import Settings
-from src.services.ml import PatentSearchService
+from src.services.health import HealthService
+from src.services.search import PatentSearchService
+from src.services.tasks import TaskService
 
 DependencyMap = dict[str, Provide]
 
@@ -24,23 +26,21 @@ async def ml_clients_lifespan(app: Litestar) -> AsyncIterator[None]:
         )
         qdrant = AsyncQdrantClient(
             url=settings.qdrant_url,
-            port=settings.qdrant_port,
+            port=settings.resolved_qdrant_port,
             api_key=settings.qdrant_api_key.get_secret_value() or None,
             timeout=settings.qdrant_timeout + 10,
             check_compatibility=False,
         )
         stack.push_async_callback(qdrant.close)
-        app.state.encoder_client = MLServerClient(
-            http, settings.encoder_model_name, batch_size=settings.encoder_batch_size
-        )
-        app.state.classifier_client = PatentClassifierClient(http, settings.classifier_model_name)
+        app.state.encoder_client = SpecterEncoderClient(http, settings.specter_model_name)
+        app.state.reranker_client = EttinRerankerClient(http, settings.reranker_model_name)
         app.state.patent_search_client = PatentSearchClient(
-            qdrant, settings.qdrant_collection.get_secret_value(), settings.qdrant_timeout
+            qdrant, settings.specter_collection, settings.qdrant_timeout
         )
         yield
 
 
-def provide_encoder_client(state: State) -> MLServerClient:
+def provide_encoder_client(state: State) -> SpecterEncoderClient:
     return state.encoder_client
 
 
@@ -48,16 +48,31 @@ def provide_patent_search_client(state: State) -> PatentSearchClient:
     return state.patent_search_client
 
 
-def provide_classifier_client(state: State) -> PatentClassifierClient:
-    return state.classifier_client
+def provide_reranker_client(state: State) -> EttinRerankerClient:
+    return state.reranker_client
 
 
 def provide_patent_search_service(
-    encoder_client: NamedDependency[MLServerClient],
+    encoder_client: NamedDependency[SpecterEncoderClient],
     patent_search_client: NamedDependency[PatentSearchClient],
-    classifier_client: NamedDependency[PatentClassifierClient],
+    reranker_client: NamedDependency[EttinRerankerClient],
+    settings: NamedDependency[Settings],
 ) -> PatentSearchService:
-    return PatentSearchService(encoder_client, patent_search_client, classifier_client)
+    return PatentSearchService(
+        encoder_client,
+        patent_search_client,
+        reranker_client,
+        rerank_candidates=settings.rerank_candidates,
+    )
+
+
+def provide_health_service(state: State, settings: NamedDependency[Settings]) -> HealthService:
+    return HealthService(settings, state.get("pipeline"))
+
+
+def provide_task_service(state: State) -> TaskService:
+    runtime = state.get("pipeline")
+    return TaskService(runtime, getattr(runtime, "repository", None))
 
 
 def create_settings_provider(settings: Settings) -> Callable[[], Settings]:
@@ -69,9 +84,11 @@ def create_settings_provider(settings: Settings) -> Callable[[], Settings]:
 
 def create_dependencies(settings: Settings) -> DependencyMap:
     return {
+        "health_service": Provide(provide_health_service, sync_to_thread=False),
+        "task_service": Provide(provide_task_service, sync_to_thread=False),
         "encoder_client": Provide(provide_encoder_client, sync_to_thread=False),
         "patent_search_client": Provide(provide_patent_search_client, sync_to_thread=False),
-        "classifier_client": Provide(provide_classifier_client, sync_to_thread=False),
+        "reranker_client": Provide(provide_reranker_client, sync_to_thread=False),
         "patent_search_service": Provide(provide_patent_search_service, sync_to_thread=False),
         "settings": Provide(
             create_settings_provider(settings),

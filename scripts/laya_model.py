@@ -1,5 +1,3 @@
-"""MLflow wrapper for the multilingual Laya zero-shot relevance challenger."""
-
 import json
 import os
 

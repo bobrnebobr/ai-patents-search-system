@@ -4,5 +4,5 @@
   "http_port": 8080,
   "parallel_workers": 0,
   "load_models_at_startup": true,
-  "model_repository_root": "/opt/ml/models"
+  "model_repository_root": "./ml/models"
 }

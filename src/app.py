@@ -8,12 +8,15 @@ from litestar.middleware import DefineMiddleware
 from litestar.types import ASGIApp, Receive, Scope, Send
 from loguru import logger
 
-from src.api.health import health, healthz
+from src.api.exception_handlers import EXCEPTION_HANDLERS
+from src.api.health import health, healthz, readyz
 from src.api.ml import MLController
+from src.api.tasks import process_patents, submit_task, task_metrics, task_result, task_status
 from src.api.version import version
 from src.config import Settings
 from src.dependencies import create_dependencies, ml_clients_lifespan
 from src.logging_config import setup_logging
+from src.messaging.broker import PipelineRuntime
 
 
 def request_logging_middleware(*, app: ASGIApp) -> ASGIApp:
@@ -59,15 +62,39 @@ def create_app(
 ) -> Litestar:
     app_settings = settings if settings is not None else Settings()
     dependencies = create_dependencies(app_settings)
+    runtime = PipelineRuntime(app_settings) if app_settings.pipeline_enabled else None
 
     def configure_app_logging() -> None:
         setup_logging(app_settings.log_level)
 
+    async def start_pipeline(app: Litestar) -> None:
+        if runtime is None:
+            return
+        app.state.pipeline = runtime
+        await runtime.start()
+
+    async def stop_pipeline() -> None:
+        if runtime is not None:
+            await runtime.stop()
+
     return Litestar(
-        route_handlers=[healthz, health, version, MLController],
+        route_handlers=[
+            healthz,
+            readyz,
+            health,
+            version,
+            MLController,
+            process_patents,
+            submit_task,
+            task_metrics,
+            task_status,
+            task_result,
+        ],
         dependencies=dependencies,
+        exception_handlers=EXCEPTION_HANDLERS,
         middleware=[DefineMiddleware(request_logging_middleware)],
-        on_startup=[configure_app_logging],
+        on_startup=[configure_app_logging, start_pipeline],
+        on_shutdown=[stop_pipeline],
         state=State({"settings": app_settings}),
         lifespan=[ml_clients_lifespan],
     )

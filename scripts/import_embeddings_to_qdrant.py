@@ -1,31 +1,30 @@
 #!/usr/bin/env python3
-"""Import a complete MLflow embedding Run from RustFS into a versioned Qdrant collection.
-
-Credentials are read from .env. No collection is deleted or recreated. Downloads
-are verified by SHA256; stable UUIDs and per-part checkpoints make retries safe.
-"""
-
 from __future__ import annotations
 
 import argparse
 import hashlib
 import os
+import sys
 import uuid
 from datetime import date
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-import boto3
 import numpy as np
 import polars as pl
 import requests
 from botocore.client import BaseClient
-from botocore.config import Config
 from dotenv import load_dotenv
 from qdrant_client import QdrantClient, models
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from src.clients.s3 import create_s3_client  # noqa: E402
+from src.config import Settings  # noqa: E402
+
 PAYLOAD_COLUMNS = [
     "publication_id",
     "family_id",
@@ -157,7 +156,15 @@ def create_client(args: argparse.Namespace) -> QdrantClient:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=(
+            "Import a complete MLflow embedding Run from S3 into a versioned Qdrant "
+            "collection.\n"
+            "\n"
+            "Credentials are read from .env. No collection is deleted or recreated. Downloads\n"
+            "are verified by SHA256; stable UUIDs and per-part checkpoints make retries safe.\n"
+        )
+    )
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--collection")
     parser.add_argument("--tunnel", action="store_true", help="SSH ports 18333/18334")
@@ -169,13 +176,7 @@ def main() -> None:
     dimension = manifest["embedding_dimension"]
     cache = ROOT / "data" / "qdrant_import" / args.run_id
     cache.mkdir(parents=True, exist_ok=True)
-    s3 = boto3.client(
-        "s3",
-        endpoint_url=os.environ["RUSTFS_ENDPOINT"],
-        aws_access_key_id=os.environ["RUSTFS_ACCESS_KEY"],
-        aws_secret_access_key=os.environ["RUSTFS_SECRET_KEY"],
-        config=Config(signature_version="s3v4", s3={"addressing_style": "path"}),
-    )
+    s3 = create_s3_client(Settings(_env_file=None))
     dataset_path = download_verified(
         s3, manifest["dataset_source"], cache / "patents_search.parquet", manifest["dataset_sha256"]
     )
@@ -202,7 +203,7 @@ def main() -> None:
         if len(set(ids)) != len(ids) or seen.intersection(ids):
             raise ValueError("Duplicate publication_id in embeddings")
         seen.update(ids)
-        print(f"Verified RustFS part {part['part'] + 1}/{len(manifest['parts'])}", flush=True)
+        print(f"Verified S3 part {part['part'] + 1}/{len(manifest['parts'])}", flush=True)
     if seen != set(dataset["publication_id"].to_list()):
         raise ValueError("Embedding IDs do not match the dataset")
 

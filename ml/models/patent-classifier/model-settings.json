@@ -1,7 +1,0 @@
-{
-  "name": "patent-classifier",
-  "implementation": "runtime.PandasMLflowRuntime",
-  "parameters": {
-    "uri": "models:/patent-classifier@champion"
-  }
-}

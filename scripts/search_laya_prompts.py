@@ -1,5 +1,3 @@
-"""Select a prompt on the old diagnostic set, then evaluate once on unseen families."""
-
 import hashlib
 import json
 from datetime import UTC, datetime

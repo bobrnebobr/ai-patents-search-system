@@ -7,17 +7,21 @@ import pytest
 from qdrant_client import models
 from testcontainers.community.qdrant import QdrantContainer
 
-from src.clients.errors import UpstreamError
-from src.clients.mlserver import MLServerClient, PatentClassifierClient
+from src.clients.errors import (
+    UpstreamBadResponseError,
+    UpstreamError,
+    UpstreamUnavailableError,
+)
+from src.clients.mlserver import EttinRerankerClient, SpecterEncoderClient
 from src.clients.qdrant import PatentSearchClient
-from src.schemas import PatentClassification
-from src.services.ml import PatentSearchService
+from src.schemas.indexing import SPECTER_DIMENSION, specter_collection_metadata
+from src.services.search import PatentSearchService
 
 pytestmark = pytest.mark.integration
 
 
 def vector(first: float, second: float = 0.0) -> list[float]:
-    return [first, second, *([0.0] * 1022)]
+    return [first, second, *([0.0] * (SPECTER_DIMENSION - 2))]
 
 
 @pytest.fixture(scope="module")
@@ -33,7 +37,10 @@ def collection(qdrant: QdrantContainer) -> Iterator[str]:
     try:
         client.create_collection(
             collection_name=name,
-            vectors_config=models.VectorParams(size=1024, distance=models.Distance.COSINE),
+            vectors_config=models.VectorParams(
+                size=SPECTER_DIMENSION, distance=models.Distance.COSINE
+            ),
+            metadata=specter_collection_metadata(uuid4(), "UPLOADED"),
         )
         yield name
     finally:
@@ -150,7 +157,7 @@ def test_missing_collection_returns_safe_error(qdrant: QdrantContainer) -> None:
                 )
         finally:
             await sdk.close()
-        assert caught.value.status_code == 503
+        assert isinstance(caught.value, UpstreamUnavailableError)
         assert str(caught.value) == "Qdrant search failed"
 
     asyncio.run(run())
@@ -175,7 +182,7 @@ def test_invalid_payload_returns_safe_error(
                 await PatentSearchClient(sdk, collection, timeout=5).search(vector(1.0), 1)
         finally:
             await sdk.close()
-        assert caught.value.status_code == 502
+        assert isinstance(caught.value, UpstreamBadResponseError)
 
     asyncio.run(run())
 
@@ -185,28 +192,28 @@ def test_search_service_with_real_qdrant(
     collection: str,
 ) -> None:
     seed_patents(qdrant, collection)
-    encoder = AsyncMock(spec=MLServerClient)
+    encoder = AsyncMock(spec=SpecterEncoderClient)
     encoder.encode.return_value = vector(1.0)
-    encoder.encode_batch.return_value = [vector(1.0), vector(0.8, 0.6)]
-    classifier = AsyncMock(spec=PatentClassifierClient)
-    classifier.classify.return_value = [
-        PatentClassification(label="relevant", score=0.9),
-        PatentClassification(label="not_relevant", score=0.1),
-    ]
+    reranker = AsyncMock(spec=EttinRerankerClient)
+    reranker.rerank.return_value = [-2.0, 5.0, -3.0]
 
     async def run() -> None:
         sdk = qdrant.get_async_client(check_compatibility=False, timeout=10)
         try:
             service = PatentSearchService(
-                encoder, PatentSearchClient(sdk, collection, timeout=5), classifier
+                encoder, PatentSearchClient(sdk, collection, timeout=5), reranker
             )
             response = await service.search("Battery recycling", 2)
         finally:
             await sdk.close()
         assert len(response.patents) == 2
-        assert response.patents[0].publication_id == "EP-BATTERY"
-        assert response.patents[0].relevance_label == "relevant"
-        assert response.patents[1].relevance_label == "not_relevant"
+        assert [patent.publication_id for patent in response.patents] == [
+            "EP-RELATED",
+            "EP-BATTERY",
+        ]
+        assert [patent.score for patent in response.patents] == pytest.approx([0.8, 1.0])
+        assert [patent.rerank_score for patent in response.patents] == [5.0, -2.0]
+        assert [patent.relevance_label for patent in response.patents] == [None, None]
         encoder.encode.assert_awaited_once_with("Battery recycling")
 
     asyncio.run(run())

@@ -1,28 +1,100 @@
+x-build: &radar-build
+  context: .
+  dockerfile: Dockerfile
+  args:
+    APP_VERSION: "${APP_VERSION:-0.1.0}"
+    APP_COMMIT_SHA: "${APP_COMMIT_SHA:-local}"
+
+x-pipeline: &pipeline
+  DATABASE_URL: "${COMPOSE_DATABASE_URL:-postgresql://postgres:postgres@postgres:5432/ai_patent_search}"
+  LOG_LEVEL: "${LOG_LEVEL:-INFO}"
+  RABBITMQ_URL: "${COMPOSE_RABBITMQ_URL:-amqp://patent:patent@rabbitmq:5672/}"
+  TASK_QUEUE: "${TASK_QUEUE:-patent.tasks}"
+  DLQ_QUEUE: "${DLQ_QUEUE:-patent.tasks.dlq}"
+  BACKPRESSURE_ENABLED: "${BACKPRESSURE_ENABLED:-true}"
+  QUEUE_MAX_LENGTH: "${QUEUE_MAX_LENGTH:-40}"
+  PUBLISH_TIMEOUT_SECONDS: "${PUBLISH_TIMEOUT_SECONDS:-2}"
+  RETRY_AFTER_SECONDS: "${RETRY_AFTER_SECONDS:-2}"
+  MAX_DELIVERY_ATTEMPTS: "${MAX_DELIVERY_ATTEMPTS:-3}"
+
+x-qdrant: &qdrant
+  QDRANT_URL: "${QDRANT_URL:-https://qdrant.bobrnebobr.ru}"
+  QDRANT_PORT: "${QDRANT_PORT:-443}"
+  QDRANT_API_KEY: "${QDRANT_API_KEY:-}"
+  QDRANT_COLLECTION: "${QDRANT_COLLECTION:-}"
+  SPECTER_COLLECTION: "${SPECTER_COLLECTION:-patents_specter3_small_v1}"
+  QDRANT_TIMEOUT: "${QDRANT_TIMEOUT:-300}"
+
+x-s3: &s3
+  S3_ENDPOINT: "${S3_ENDPOINT-${RUSTFS_ENDPOINT:-}}"
+  S3_ACCESS_KEY: "${S3_ACCESS_KEY-${RUSTFS_ACCESS_KEY:-}}"
+  S3_SECRET_KEY: "${S3_SECRET_KEY-${RUSTFS_SECRET_KEY:-}}"
+  S3_BUCKET: "${S3_BUCKET-${RUSTFS_BUCKET:-datasets}}"
+  S3_REGION: "${S3_REGION:-us-east-1}"
+
+x-mlflow: &mlflow
+  MLFLOW_TRACKING_URI: "${MLFLOW_TRACKING_URI:-https://mlflow.bobrnebobr.ru}"
+  MLFLOW_TRACKING_USERNAME: "${MLFLOW_TRACKING_USERNAME:-}"
+  MLFLOW_TRACKING_PASSWORD: "${MLFLOW_TRACKING_PASSWORD:-}"
+
+x-specter-model: &specter-model
+  type: bind
+  source: ./data/models/specter3-small-8a5075f072373099637dddf69e66e4d9c1ab5e16
+  target: /app/data/models/specter3-small-8a5075f072373099637dddf69e66e4d9c1ab5e16
+  read_only: true
+  bind:
+    create_host_path: false
+
+x-infrastructure: &infrastructure
+  postgres:
+    condition: service_healthy
+  rabbitmq:
+    condition: service_healthy
+  migrate:
+    condition: service_completed_successfully
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-epo-importer: &epo-importer
+  build:
+    <<: *radar-build
+    target: importer
+  environment: &epo-environment
+    <<: [*pipeline, *s3]
+    EPO_OPS_CONSUMER_KEY: "${EPO_OPS_CONSUMER_KEY:-}"
+    EPO_OPS_CONSUMER_SECRET: "${EPO_OPS_CONSUMER_SECRET:-}"
+    EPO_COMPACT: "${EPO_COMPACT:-false}"
+    EPO_LOCAL_ADDRESS: "${EPO_LOCAL_ADDRESS:-}"
+    EPO_PUBLICATION_LAG_DAYS: "${EPO_PUBLICATION_LAG_DAYS:-2}"
+    EPO_REQUEST_INTERVAL_SECONDS: "${EPO_REQUEST_INTERVAL_SECONDS:-6}"
+    EPO_PUBLISH_RETRY_LIMIT: "${EPO_PUBLISH_RETRY_LIMIT:-30}"
+  depends_on: *infrastructure
+  logging: *logging
+  networks:
+    - ai-patent-search-network
+
 services:
-  ml:
-    build:
-      context: ./ml
-    container_name: ai-patent-search-ml
-    profiles: ["ml"]
+  rabbitmq:
+    image: rabbitmq:4.1-management-alpine
+    hostname: rabbitmq
     environment:
-      MLFLOW_TRACKING_URI: "${MLFLOW_TRACKING_URI:-}"
-      MLFLOW_TRACKING_USERNAME: "${MLFLOW_TRACKING_USERNAME:-}"
-      MLFLOW_TRACKING_PASSWORD: "${MLFLOW_TRACKING_PASSWORD:-}"
-      MLFLOW_ENABLE_PROXY_MULTIPART_DOWNLOAD: "false"
-      MLFLOW_HTTP_REQUEST_TIMEOUT: "1800"
+      RABBITMQ_DEFAULT_USER: "${COMPOSE_RABBITMQ_USER:-patent}"
+      RABBITMQ_DEFAULT_PASS: "${COMPOSE_RABBITMQ_PASSWORD:-patent}"
     ports:
-      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:5672:5672"
+      - "127.0.0.1:15672:15672"
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; [urllib.request.urlopen(f'http://127.0.0.1:8080/v2/models/{name}/ready', timeout=5) for name in ('patent-bi-encoder', 'patent-classifier')]"]
-      interval: 30s
-      timeout: 10s
-      retries: 5
-      start_period: 10m
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    logging: *logging
     networks:
       - ai-patent-search-network
     restart: unless-stopped
@@ -31,26 +103,22 @@ services:
     image: postgres:16-alpine
     container_name: ai-patent-search-postgres
     environment:
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
-      POSTGRES_DB: ai_patent_search
+      POSTGRES_USER: "${COMPOSE_POSTGRES_USER:-postgres}"
+      POSTGRES_PASSWORD: "${COMPOSE_POSTGRES_PASSWORD:-postgres}"
+      POSTGRES_DB: "${COMPOSE_POSTGRES_DB:-ai_patent_search}"
       TZ: Europe/Moscow
       PGTZ: Europe/Moscow
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres-data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d ai_patent_search"]
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
       interval: 10s
       timeout: 5s
       retries: 5
       start_period: 10s
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
+    logging: *logging
     networks:
       - ai-patent-search-network
     deploy:
@@ -63,42 +131,40 @@ services:
           memory: 256M
     restart: unless-stopped
 
-  app:
+  migrate:
     build:
-      context: .
-      dockerfile: Dockerfile
-    container_name: ai-patent-search-app
+      <<: *radar-build
+      target: api
+    command: ["alembic", "upgrade", "head"]
     environment:
-      DATABASE_URL: "postgresql://postgres:postgres@postgres:5432/ai_patent_search"
-      LOG_LEVEL: INFO
-      APP_VERSION: "0.1.0"
-      APP_COMMIT_SHA: "local"
-      MLSERVER_URL: "http://ml:8080"
-      ENCODER_MODEL_NAME: "${ENCODER_MODEL_NAME:-patent-bi-encoder}"
-      CLASSIFIER_MODEL_NAME: "${CLASSIFIER_MODEL_NAME:-patent-classifier}"
-      ENCODER_BATCH_SIZE: "${ENCODER_BATCH_SIZE:-8}"
-      MLSERVER_TIMEOUT: "${MLSERVER_TIMEOUT:-60}"
-      QDRANT_URL: "${QDRANT_URL:-http://localhost}"
-      QDRANT_PORT: "${QDRANT_PORT:-443}"
-      QDRANT_API_KEY: "${QDRANT_API_KEY:-}"
-      QDRANT_COLLECTION: "${QDRANT_COLLECTION:-}"
-      QDRANT_TIMEOUT: "${QDRANT_TIMEOUT:-300}"
-    ports:
-      - "8000:8000"
+      DATABASE_URL: "${COMPOSE_DATABASE_URL:-postgresql://postgres:postgres@postgres:5432/ai_patent_search}"
     depends_on:
       postgres:
         condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "uv run python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)\""]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-      start_period: 10s
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
+      disable: true
+    logging: *logging
+    networks:
+      - ai-patent-search-network
+    restart: "no"
+
+  app:
+    build:
+      <<: *radar-build
+      target: api
+    container_name: ai-patent-search-app
+    environment:
+      <<: [*pipeline, *qdrant]
+      PIPELINE_ENABLED: "${COMPOSE_PIPELINE_ENABLED:-true}"
+      MLSERVER_URL: "${COMPOSE_MLSERVER_URL:-http://ml:8080}"
+      SPECTER_MODEL_NAME: "${SPECTER_MODEL_NAME:-specter3-small}"
+      RERANKER_MODEL_NAME: "${RERANKER_MODEL_NAME:-ettin-reranker-32m}"
+      RERANK_CANDIDATES: "${RERANK_CANDIDATES:-30}"
+      MLSERVER_TIMEOUT: "${MLSERVER_TIMEOUT:-60}"
+    ports:
+      - "8000:8000"
+    depends_on: *infrastructure
+    logging: *logging
     networks:
       - ai-patent-search-network
     deploy:
@@ -111,8 +177,92 @@ services:
           memory: 128M
     restart: unless-stopped
 
+  worker:
+    build:
+      <<: *radar-build
+      target: worker
+    init: true
+    stop_grace_period: "${WORKER_STOP_GRACE_PERIOD:-90s}"
+    environment:
+      <<: [*pipeline, *qdrant, *s3, *mlflow]
+      WORKER_CONCURRENCY: "${WORKER_CONCURRENCY:-2}"
+      WORKER_GRACEFUL_TIMEOUT: "${WORKER_GRACEFUL_TIMEOUT:-60}"
+      EMBEDDING_CACHE_SIZE: "${EMBEDDING_CACHE_SIZE:-4096}"
+      INFERENCE_THREADS: "${INFERENCE_THREADS:-1}"
+      INFERENCE_DELAY_SECONDS: "${INFERENCE_DELAY_SECONDS:-1}"
+      MODEL_BACKEND: "${MODEL_BACKEND:-mlflow}"
+      ML_MODEL_CACHE_DIR: "${ML_MODEL_CACHE_DIR:-/var/cache/patent-radar/mlflow}"
+      ENCODER_MODEL_URI: "${ENCODER_MODEL_URI:-models:/patent-bi-encoder@champion}"
+      CLASSIFIER_MODEL_URI: "${CLASSIFIER_MODEL_URI:-models:/patent-classifier@champion}"
+      ENCODER_BATCH_SIZE: "${ENCODER_BATCH_SIZE:-8}"
+      LOCAL_ENCODER_PATH: "/models/bge-m3"
+      LOCAL_ENCODER_REVISION: "${LOCAL_ENCODER_REVISION:-}"
+      LOCAL_CLASSIFIER_PATH: "/classifier/head.pt"
+      LOCAL_CLASSIFIER_META_PATH: "/classifier/head_meta.json"
+    depends_on: *infrastructure
+    logging: *logging
+    networks:
+      - ai-patent-search-network
+    volumes:
+      - model-cache:/var/cache/patent-radar
+      - ./models/bge-m3:/models/bge-m3:ro
+      - ./scripts/work:/classifier:ro
+      - *specter-model
+    restart: unless-stopped
+
+  scheduler:
+    <<: *epo-importer
+    command: ["python", "-m", "src.jobs.scheduler"]
+    init: true
+    stop_grace_period: 90s
+    environment:
+      <<: *epo-environment
+      EPO_SYNC_HOUR: "${EPO_SYNC_HOUR:-3}"
+      EPO_SYNC_MINUTE: "${EPO_SYNC_MINUTE:-15}"
+      EPO_SYNC_TIMEZONE: "${EPO_SYNC_TIMEZONE:-Europe/Moscow}"
+    restart: unless-stopped
+
+  epo-sync:
+    <<: *epo-importer
+    profiles: ["importer"]
+    entrypoint: ["python", "-m", "src.jobs.sync_epo"]
+    command: []
+
+  ml:
+    build:
+      <<: *radar-build
+      target: inference
+    container_name: ai-patent-search-ml
+    profiles: ["ml"]
+    environment:
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      INFERENCE_THREADS: "${INFERENCE_THREADS:-1}"
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - *specter-model
+      - type: bind
+        source: ./data/models/ettin-b33e5ceb5110773ea9cf5e00c9bedc83a8c2afdd
+        target: /app/data/models/ettin-b33e5ceb5110773ea9cf5e00c9bedc83a8c2afdd
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; [urllib.request.urlopen(f'http://127.0.0.1:8080/v2/models/{name}/ready', timeout=5) for name in ('specter3-small', 'ettin-reranker-32m')]\""]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 10m
+    logging: *logging
+    networks:
+      - ai-patent-search-network
+    restart: unless-stopped
+
 volumes:
   postgres-data:
+  rabbitmq-data:
+  model-cache:
 
 networks:
   ai-patent-search-network:
