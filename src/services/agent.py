@@ -1,5 +1,6 @@
 import re
-from asyncio import timeout
+from asyncio import Timeout, get_running_loop, timeout
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import Annotated
 
@@ -40,7 +41,8 @@ Use prior turns to carry the topic and constraints into follow-up searches.
 For references like "the second patent", use the numbered results from the most
 recent search in the dialogue; ask for clarification if there is no clear match.
 If the user asks to download an original PDF, call download_patent_pdf. For
-"download the second patent" call it with position=2; do not make a new search.
+"download the second patent" call it with position=2, using any search requested
+in the same message first. When asked only to download, use the existing results.
 Use publication_id only when the user gives an exact publication identifier.
 Tell the user whether the download succeeded. Use only a link returned by the tool.
 Keep the numbered list of new hits in the order received, with each identifier
@@ -62,9 +64,11 @@ SearchLimit = Annotated[int, Field(ge=1, le=5)]
 @dataclass
 class PatentAgentDeps:
     search_service: PatentSearchService
-    prior_sources: list[PatentSource]
+    latest_sources: list[PatentSource]
+    deadline: Timeout
+    download_pins: ExitStack = field(default_factory=ExitStack)
+    download_started: bool = False
     search_queries: list[str] = field(default_factory=list)
-    sources: dict[str, PatentSource] = field(default_factory=dict)
     downloads: list[PatentDownload] = field(default_factory=list)
 
 
@@ -105,15 +109,17 @@ class PatentAgent:
             ),
             [],
         )
-        deps = PatentAgentDeps(search_service, prior_sources)
+        deadline = timeout(self._timeout_seconds)
+        deps = PatentAgentDeps(search_service, prior_sources, deadline)
         try:
-            async with timeout(self._timeout_seconds):
-                result = await self._agent.run(
-                    request.message,
-                    deps=deps,
-                    message_history=conversation_messages(request.history),
-                    usage_limits=UsageLimits(request_limit=5, tool_calls_limit=3),
-                )
+            with deps.download_pins:
+                async with deadline:
+                    result = await self._agent.run(
+                        request.message,
+                        deps=deps,
+                        message_history=conversation_messages(request.history),
+                        usage_limits=UsageLimits(request_limit=5, tool_calls_limit=3),
+                    )
         except (TimeoutError, ModelTimeoutError) as error:
             raise UpstreamTimeoutError("Patent agent timed out") from error
         except ModelHTTPError as error:
@@ -129,7 +135,7 @@ class PatentAgent:
                 "Patent agent could not complete its response"
             ) from error
 
-        sources = list(deps.sources.values())
+        sources = deps.latest_sources if deps.search_queries else []
         turn = AgentChatTurn(
             message=request.message,
             answer=result.output[:MAX_HISTORY_ANSWER_LENGTH],
@@ -151,10 +157,11 @@ def build_patent_agent(
     *,
     pdf_client: EpoPdfClient | None = None,
     downloads: PatentDownloads | None = None,
+    download_timeout_seconds: float = 900,
 ) -> PatentAgent:
     agent = Agent(model, deps_type=PatentAgentDeps, instructions=INSTRUCTIONS)
 
-    @agent.tool
+    @agent.tool(sequential=True)
     async def search_patents(
         ctx: RunContext[PatentAgentDeps], query_en: SearchQuery, limit: SearchLimit = 5
     ) -> list[dict[str, str]]:
@@ -164,16 +171,18 @@ def build_patent_agent(
 
         result = await ctx.deps.search_service.search(query_en, limit)
         ctx.deps.search_queries.append(query_en)
-        matches = []
+        matches = {}
         for patent in result.patents:
             source = PatentSource(publication_id=patent.publication_id, title=patent.title[:1000])
-            ctx.deps.sources.setdefault(source.publication_id, source)
-            matches.append({**source.model_dump(), "abstract": patent.abstract[:2000]})
-        return matches
+            matches.setdefault(source.publication_id, (source, patent.abstract[:2000]))
+        ctx.deps.latest_sources = [source for source, _ in matches.values()]
+        return [
+            {**source.model_dump(), "abstract": abstract} for source, abstract in matches.values()
+        ]
 
     if pdf_client is not None and downloads is not None:
 
-        @agent.tool
+        @agent.tool(sequential=True)
         async def download_patent_pdf(
             ctx: RunContext[PatentAgentDeps],
             position: Annotated[int, Field(ge=1, le=15)] | None = None,
@@ -183,21 +192,32 @@ def build_patent_agent(
             if (position is None) == (publication_id is None):
                 raise ModelRetry("Provide exactly one of position and publication_id.")
             if position is not None:
-                if position > len(ctx.deps.prior_sources):
+                if position > len(ctx.deps.latest_sources):
                     return {
                         "error": "No publication at that position in the latest search results."
                     }
-                publication_id = ctx.deps.prior_sources[position - 1].publication_id
+                publication_id = ctx.deps.latest_sources[position - 1].publication_id
             assert publication_id is not None
             publication_id = publication_id.strip().upper()
             for existing in ctx.deps.downloads:
                 if existing.publication_id == publication_id:
                     return existing.model_dump()
+            if not publication_id.startswith("EP") and not ctx.deps.download_started:
+                # The OPS minimum interval applies to each page of a document.
+                ctx.deps.download_started = True
+                deadline = ctx.deps.deadline
+                download_deadline = get_running_loop().time() + download_timeout_seconds
+                deadline.reschedule(max(deadline.when() or 0, download_deadline))
             try:
                 data = await pdf_client.download(publication_id)
             except EpoPdfUnavailableError as error:
                 return {"publication_id": publication_id, "error": str(error)}
-            result = downloads.save(publication_id, data)
+            result = downloads.save(publication_id, data, ctx.deps.download_pins)
+            if result is None:
+                return {
+                    "publication_id": publication_id,
+                    "error": "The PDF download cache is full. Request this file separately.",
+                }
             ctx.deps.downloads.append(result)
             return result.model_dump()
 

@@ -1,3 +1,4 @@
+from contextlib import ExitStack
 from uuid import UUID, uuid4
 
 from src.schemas.agent import PatentDownload
@@ -11,17 +12,23 @@ class PatentDownloads:
 
     def __init__(self) -> None:
         self._files: dict[UUID, tuple[str, bytes]] = {}
+        self._pinned: set[UUID] = set()
         self._bytes = 0
 
-    def save(self, publication_id: str, data: bytes) -> PatentDownload:
-        while self._files and (
-            self._bytes + len(data) > MAX_CACHE_BYTES or len(self._files) >= MAX_FILES
-        ):
-            _, old = self._files.pop(next(iter(self._files)))
+    def save(self, publication_id: str, data: bytes, pins: ExitStack) -> PatentDownload | None:
+        pinned_bytes = sum(len(self._files[file_id][1]) for file_id in self._pinned)
+        if pinned_bytes + len(data) > MAX_CACHE_BYTES or len(self._pinned) >= MAX_FILES:
+            return None
+
+        while self._bytes + len(data) > MAX_CACHE_BYTES or len(self._files) >= MAX_FILES:
+            oldest = next(file_id for file_id in self._files if file_id not in self._pinned)
+            _, old = self._files.pop(oldest)
             self._bytes -= len(old)
         file_id = uuid4()
         self._files[file_id] = (publication_id, data)
         self._bytes += len(data)
+        self._pinned.add(file_id)
+        pins.callback(self._pinned.remove, file_id)
         return PatentDownload(
             publication_id=publication_id, download_url=f"/api/v1/agent/downloads/{file_id}"
         )

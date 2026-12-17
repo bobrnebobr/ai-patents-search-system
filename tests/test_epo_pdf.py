@@ -1,9 +1,11 @@
 from io import BytesIO
+from types import SimpleNamespace
 
 import httpx
 import pytest
 from pypdf import PdfReader, PdfWriter
 
+from src.clients import epo
 from src.clients.epo import EpoClient
 from src.clients.epo_pdf import EpoPdfClient, EpoPdfUnavailableError
 from src.clients.errors import UpstreamBadResponseError
@@ -37,14 +39,26 @@ async def test_public_eps_pdf() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("prefix", ["", "published-data/images/"])
-async def test_ops_assembles_only_exact_full_document_in_page_order(prefix: str) -> None:
+async def test_ops_assembles_only_exact_full_document_in_page_order(
+    monkeypatch, prefix: str
+) -> None:
     page_data = pdf_page()
     ranges = []
+    starts = []
+    now = 0.0
+
+    async def sleep(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+
+    monkeypatch.setattr(epo, "monotonic", lambda: now)
+    monkeypatch.setattr(epo, "asyncio", SimpleNamespace(sleep=sleep))
 
     def reply(request: httpx.Request) -> httpx.Response:
         assert request.url.host == "ops.epo.org"
         if request.url.path.endswith("/auth/accesstoken"):
             return httpx.Response(200, json={"access_token": "fixture-token", "expires_in": 1200})
+        starts.append(now)
         assert request.headers["authorization"] == "Bearer fixture-token"
         if request.url.path.endswith("/publication/docdb/WO.2026138695.A1/images"):
             return httpx.Response(
@@ -59,12 +73,19 @@ async def test_ops_assembles_only_exact_full_document_in_page_order(prefix: str)
             )
         assert request.url.path.endswith("/images/WO/2026138695/A1/fullimage.pdf")
         ranges.append(request.headers["X-OPS-Range"])
+        if ranges == ["1"]:
+            if prefix:
+                return httpx.Response(
+                    429, headers={"Retry-After": "9000", "X-Throttling-Control": "images=black:0"}
+                )
+            return httpx.Response(429, headers={"Retry-After": "9"})
         return httpx.Response(200, content=page_data)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as http:
         client = EpoPdfClient(http, EpoClient(http, "key", "secret", 6))
         data = await client.download("WO2026138695A1")
-    assert ranges == ["1", "2"]
+    assert ranges == ["1", "1", "2"]
+    assert starts == [0, 6, 15, 21]
     assert len(PdfReader(BytesIO(data)).pages) == 2
 
 

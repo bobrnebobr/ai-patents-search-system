@@ -25,6 +25,7 @@ class Settings(BaseSettings):
     agent_llm_model: str = ""
     agent_llm_api_key: SecretStr = SecretStr("")
     agent_timeout_seconds: float = Field(default=45.0, gt=0)
+    agent_pdf_timeout_seconds: float = Field(default=900.0, gt=0)
 
     qdrant_url: str = "http://localhost"
     qdrant_port: int | None = Field(default=None, ge=1, le=65535)

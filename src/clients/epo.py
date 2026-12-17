@@ -1,6 +1,8 @@
 import asyncio
 import json
 import re
+from asyncio import Lock
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
@@ -10,7 +12,8 @@ from xml.etree import ElementTree as ET
 import httpx
 
 TOKEN_URL = "https://ops.epo.org/3.2/auth/accesstoken"
-SEARCH_URL = "https://ops.epo.org/3.2/rest-services/published-data/search/biblio"
+OPS_ROOT = "https://ops.epo.org/3.2/rest-services/published-data"
+SEARCH_URL = f"{OPS_ROOT}/search/biblio"
 PAGE_SIZE = 100
 MAX_RESULTS_PER_QUERY = 2_000
 MAX_RETRIES = 6
@@ -18,6 +21,10 @@ RETRYABLE_STATUSES = {429, 500, 502, 503, 504}
 
 
 class EpoError(RuntimeError):
+    pass
+
+
+class EpoResponseTooLargeError(EpoError):
     pass
 
 
@@ -202,20 +209,22 @@ class EpoPage:
         return cls(content, total, end, publications)
 
 
-def _retry_delay(response: httpx.Response | None, attempt: int) -> float:
+def _retry_delay(response: httpx.Response | None, attempt: int, throttle_name: str) -> float:
     backoff = min(2**attempt, 60)
     if response is None or not (value := response.headers.get("Retry-After")):
         return backoff
     try:
         seconds = float(value)
+        if re.search(
+            rf"\b{throttle_name}=black:", response.headers.get("X-Throttling-Control", "")
+        ):
+            # OPS sends a millisecond countdown for its own throttling response.
+            seconds /= 1000
     except ValueError:
         try:
             seconds = (parsedate_to_datetime(value) - datetime.now(UTC)).total_seconds()
         except (ValueError, TypeError):
             return backoff
-    if "search=black:" in response.headers.get("X-Throttling-Control", ""):
-        # OPS reports millisecond countdowns for its own search throttle.
-        seconds /= 1000
     return max(seconds, backoff)
 
 
@@ -239,6 +248,7 @@ class EpoClient:
             else {}
         )
         self.next_request = 0.0
+        self._request_lock = Lock()
         self.token = ""
         self.refresh_at = 0.0
 
@@ -270,72 +280,128 @@ class EpoClient:
             await self._authorize()
         return self.token
 
-    async def _request_page(self, query: str, begin: int, end: int) -> httpx.Response:
+    async def _get(
+        self,
+        url: str,
+        headers: dict[str, str],
+        *,
+        params: dict[str, str] | None = None,
+        byte_limit: int | None = None,
+        throttle_name: str,
+    ) -> tuple[httpx.Response, bytes]:
         self.next_request = monotonic() + self.interval_seconds
-        requested_range = f"{begin}-{end}"
         async with self.http.stream(
             "GET",
-            SEARCH_URL,
-            # Include the range in the URL so caches can distinguish pages.
-            params={"q": query, "Range": requested_range},
-            headers={
-                "Authorization": f"Bearer {self.token}",
-                "Accept": "application/exchange+xml",
-                "X-OPS-Range": requested_range,
-                **self.compact_headers,
-            },
+            url,
+            params=params,
+            headers={**headers, "Authorization": f"Bearer {self.token}"},
+            follow_redirects=False,
         ) as response:
             self._reject_challenge(response)
             try:
-                await response.aread()
+                if byte_limit is None:
+                    body = await response.aread()
+                elif response.is_success:
+                    data = bytearray()
+                    async for chunk in response.aiter_bytes(chunk_size=65536):
+                        if len(data) + len(chunk) > byte_limit:
+                            raise EpoResponseTooLargeError("OPS response exceeds the size limit")
+                        data.extend(chunk)
+                    body = bytes(data)
+                else:
+                    body = b""
             finally:
                 throttle = response.headers.get("X-Throttling-Control", "")
-                if match := re.search(r"search=(?:green|yellow|red):([1-9][0-9]*)", throttle):
+                if match := re.search(
+                    rf"\b{throttle_name}=(?:green|yellow|red):([1-9][0-9]*)", throttle
+                ):
                     self.next_request = max(
                         self.next_request, monotonic() + 60 / int(match.group(1))
                     )
-        return response
+        return response, body
+
+    async def _request_with_retries(
+        self, send: Callable[[], Awaitable[tuple[httpx.Response, bytes]]], throttle_name: str
+    ) -> tuple[httpx.Response, bytes]:
+        async with self._request_lock:
+            return await self._retry(send, throttle_name)
+
+    async def _retry(
+        self, send: Callable[[], Awaitable[tuple[httpx.Response, bytes]]], throttle_name: str
+    ) -> tuple[httpx.Response, bytes]:
+        refreshed = False
+        for attempt in range(MAX_RETRIES):
+            try:
+                await asyncio.sleep(max(0, self.next_request - monotonic()))
+                await self.access_token()
+                response, body = await send()
+                if response.status_code == 401 and not refreshed and attempt < MAX_RETRIES - 1:
+                    self.refresh_at = 0
+                    refreshed = True
+                    continue
+                if response.status_code != 404:
+                    response.raise_for_status()
+                return response, body
+            except httpx.TransportError:
+                if attempt == MAX_RETRIES - 1:
+                    raise
+                self.next_request = max(
+                    self.next_request, monotonic() + _retry_delay(None, attempt, throttle_name)
+                )
+            except httpx.HTTPStatusError as error:
+                response = error.response
+                rate_limited = response.status_code == 403 and "Retry-After" in response.headers
+                retryable = response.status_code in RETRYABLE_STATUSES or rate_limited
+                if retryable:
+                    self.next_request = max(
+                        self.next_request,
+                        monotonic() + _retry_delay(response, attempt, throttle_name),
+                    )
+                if attempt == MAX_RETRIES - 1 or not retryable:
+                    raise
+        raise EpoError("OPS page could not be retrieved")
 
     async def fetch(self, query: str, begin: int, end: int) -> EpoPage:
         if not (1 <= begin <= end <= MAX_RESULTS_PER_QUERY and end - begin < PAGE_SIZE):
             raise ValueError(f"Invalid OPS range {begin}-{end}")
         if self.compact:
             end = min(end, begin + 4)
-        refreshed = False
-        for attempt in range(MAX_RETRIES):
+
+        async def send() -> tuple[httpx.Response, bytes]:
+            nonlocal end
+            requested_range = f"{begin}-{end}"
             try:
-                await asyncio.sleep(max(0, self.next_request - monotonic()))
-                await self.access_token()
-                try:
-                    response = await self._request_page(query, begin, end)
-                except (httpx.ReadTimeout, httpx.RemoteProtocolError):
-                    if self.compact:
-                        end = begin + max(1, (end - begin + 1) // 2) - 1
-                    raise
-                if response.status_code == 401 and not refreshed:
-                    self.refresh_at = 0
-                    refreshed = True
-                    continue
-                if response.status_code == 404 and begin == 1 and _is_no_results(response.content):
-                    return EpoPage(response.content, 0, 0, ())
-                response.raise_for_status()
-                if not response.content:
-                    raise EpoError("OPS returned an empty successful response")
-                return EpoPage.parse(response.content, begin, end)
-            except httpx.TransportError:
-                if attempt == MAX_RETRIES - 1:
-                    raise
-                self.next_request = max(
-                    self.next_request, monotonic() + _retry_delay(None, attempt)
+                return await self._get(
+                    SEARCH_URL,
+                    {
+                        "Accept": "application/exchange+xml",
+                        "X-OPS-Range": requested_range,
+                        **self.compact_headers,
+                    },
+                    params={"q": query, "Range": requested_range},
+                    throttle_name="search",
                 )
-            except httpx.HTTPStatusError as error:
-                response = error.response
-                rate_limited = response.status_code == 403 and "Retry-After" in response.headers
-                if attempt == MAX_RETRIES - 1 or (
-                    response.status_code not in RETRYABLE_STATUSES and not rate_limited
-                ):
-                    raise
-                self.next_request = max(
-                    self.next_request, monotonic() + _retry_delay(response, attempt)
-                )
-        raise EpoError("OPS page could not be retrieved")
+            except (httpx.ReadTimeout, httpx.RemoteProtocolError):
+                if self.compact:
+                    end = begin + max(1, (end - begin + 1) // 2) - 1
+                raise
+
+        response, body = await self._request_with_retries(send, "search")
+        if response.status_code == 404 and begin == 1 and _is_no_results(body):
+            return EpoPage(body, 0, 0, ())
+        response.raise_for_status()
+        if not body:
+            raise EpoError("OPS returned an empty successful response")
+        return EpoPage.parse(body, begin, end)
+
+    async def read_images(self, path: str, headers: dict[str, str], limit: int) -> bytes:
+        throttle_name = "images" if path.startswith("images/") else "retrieval"
+
+        async def send() -> tuple[httpx.Response, bytes]:
+            return await self._get(
+                f"{OPS_ROOT}/{path}", headers, byte_limit=limit, throttle_name=throttle_name
+            )
+
+        response, body = await self._request_with_retries(send, throttle_name)
+        response.raise_for_status()
+        return body

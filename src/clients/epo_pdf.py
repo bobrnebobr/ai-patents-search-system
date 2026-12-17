@@ -7,7 +7,7 @@ import httpx
 from pypdf import PdfReader, PdfWriter
 from pypdf.errors import PdfReadError
 
-from src.clients.epo import EpoClient, EpoError
+from src.clients.epo import EpoClient, EpoError, EpoResponseTooLargeError
 from src.clients.errors import (
     UpstreamBadResponseError,
     UpstreamTimeoutError,
@@ -15,7 +15,6 @@ from src.clients.errors import (
 )
 
 EPS_ROOT = "https://data.epo.org/publication-server/rest/v1.2/patents"
-OPS_ROOT = "https://ops.epo.org/3.2/rest-services/published-data"
 MAX_PDF_BYTES = 16 * 1024 * 1024
 MAX_OPS_PAGES = 100
 PUBLICATION_ID = re.compile(r"([A-Z]{2})([0-9]{4,14})([A-Z][0-9]?)", re.ASCII)
@@ -64,11 +63,15 @@ class EpoPdfClient:
             raise UpstreamUnavailableError("EPO PDF service is unavailable") from error
         except httpx.HTTPStatusError as error:
             status = error.response.status_code
+            if status == 404:
+                raise EpoPdfUnavailableError("EPO has no PDF for this publication.") from error
             if status in {401, 403, 429} or status >= 500:
                 raise UpstreamUnavailableError(
                     "EPO PDF service denied or deferred the request"
                 ) from error
             raise UpstreamBadResponseError("EPO PDF service rejected the request") from error
+        except EpoResponseTooLargeError as error:
+            raise EpoPdfUnavailableError("The PDF exceeds the download size limit.") from error
         except EpoError as error:
             raise UpstreamUnavailableError("EPO OPS could not authorize the request") from error
 
@@ -80,25 +83,16 @@ class EpoPdfClient:
         *,
         ops: EpoClient | None = None,
     ) -> bytes:
-        for attempt in range(2 if ops else 1):
-            if ops:
-                headers = {
-                    **headers,
-                    "Authorization": f"Bearer {await ops.access_token(refresh=bool(attempt))}",
-                }
-            async with self._http.stream("GET", url, headers=headers) as response:
-                if response.status_code == 401 and ops and attempt == 0:
-                    continue
-                if response.status_code == 404:
-                    raise EpoPdfUnavailableError("EPO has no PDF for this publication.")
-                response.raise_for_status()
-                data = bytearray()
-                async for chunk in response.aiter_bytes(chunk_size=65536):
-                    if len(data) + len(chunk) > limit:
-                        raise EpoPdfUnavailableError("The PDF exceeds the download size limit.")
-                    data.extend(chunk)
-                return bytes(data)
-        raise UpstreamUnavailableError("EPO OPS could not authorize the request")
+        if ops is not None:
+            return await ops.read_images(url, headers, limit)
+        async with self._http.stream("GET", url, headers=headers) as response:
+            response.raise_for_status()
+            data = bytearray()
+            async for chunk in response.aiter_bytes(chunk_size=65536):
+                if len(data) + len(chunk) > limit:
+                    raise EpoPdfUnavailableError("The PDF exceeds the download size limit.")
+                data.extend(chunk)
+            return bytes(data)
 
     async def _read_pdf(
         self,
@@ -124,7 +118,7 @@ class EpoPdfClient:
             )
         reference = f"{office}.{number}.{kind}"
         payload = await self._read(
-            f"{OPS_ROOT}/publication/docdb/{reference}/images",
+            f"publication/docdb/{reference}/images",
             {"Accept": "application/ops+xml"},
             256 * 1024,
             ops=self._ops,
@@ -157,7 +151,7 @@ class EpoPdfClient:
         remaining = MAX_PDF_BYTES
         for page in range(1, count + 1):
             data = await self._read_pdf(
-                f"{OPS_ROOT}/images/{image_path}.pdf", ops=self._ops, page=page, limit=remaining
+                f"images/{image_path}.pdf", ops=self._ops, page=page, limit=remaining
             )
             remaining -= len(data)
             pages.append(data)

@@ -15,9 +15,92 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from src.app import create_app
 from src.config import Settings
 from src.schemas.search import PatentMatch
+from src.services import patent_downloads
 from src.services.agent import build_patent_agent
 
 CHAT_PATH = "/api/v1/agent/chat"
+
+
+def test_agent_searches_then_downloads_from_current_results(monkeypatch) -> None:
+    pdf = AsyncMock()
+    pdf.download.return_value = b"%PDF-1.7\n%%EOF\n"
+    ids = ["EP3000000A1", "EP4000000A1"]
+    patents = [
+        PatentMatch(publication_id=id_, title=id_, abstract="Example", score=1) for id_ in ids
+    ]
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if any(isinstance(part, ToolReturnPart) for part in messages[-1].parts):
+            return ModelResponse(parts=[TextPart("Оригинал готов.")])
+        return ModelResponse(
+            parts=[
+                ToolCallPart("search_patents", {"query_en": "battery packs"}),
+                ToolCallPart("download_patent_pdf", {"position": 2}),
+            ]
+        )
+
+    app = create_app(settings=Settings(_env_file=None, agent_llm_api_key=""))
+    with TestClient(app=app) as client:
+        app.state.patent_agent = build_patent_agent(
+            FunctionModel(model), 5, pdf_client=pdf, downloads=app.state.patent_downloads
+        )
+        monkeypatch.setattr(app.state.encoder_client, "encode", AsyncMock(return_value=[0.1]))
+        monkeypatch.setattr(
+            app.state.patent_search_client, "search", AsyncMock(return_value=patents)
+        )
+        monkeypatch.setattr(app.state.reranker_client, "rerank", AsyncMock(return_value=[1.0, 0.9]))
+        for history in (
+            [],
+            [
+                {
+                    "message": "Previous search",
+                    "answer": "Results",
+                    "sources": [
+                        {"publication_id": "EP1000000A1", "title": "First"},
+                        {"publication_id": "EP2000000A1", "title": "Second"},
+                    ],
+                }
+            ],
+        ):
+            pdf.download.reset_mock()
+            response = client.post(
+                CHAT_PATH,
+                json={"message": "Найди патенты и скачай второй", "history": history},
+            )
+            assert response.status_code == 200
+            result = response.json()
+            assert [source["publication_id"] for source in result["sources"]] == ids
+            assert result["downloads"][0]["publication_id"] == ids[1]
+            pdf.download.assert_awaited_once_with(ids[1])
+
+
+def test_agent_returns_only_pdf_links_that_fit_together_in_cache(monkeypatch) -> None:
+    monkeypatch.setattr(patent_downloads, "MAX_CACHE_BYTES", 32)
+    pdf = AsyncMock()
+    pdf.download.return_value = b"x" * 12
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if any(isinstance(part, ToolReturnPart) for part in messages[-1].parts):
+            assert "cache is full" in str(messages[-1])
+            return ModelResponse(parts=[TextPart("Два файла готовы.")])
+        return ModelResponse(
+            parts=[
+                ToolCallPart("download_patent_pdf", {"publication_id": f"EP{number}A1"})
+                for number in (1000000, 2000000, 3000000)
+            ]
+        )
+
+    app = create_app(settings=Settings(_env_file=None, agent_llm_api_key=""))
+    with TestClient(app=app) as client:
+        app.state.patent_agent = build_patent_agent(
+            FunctionModel(model), 5, pdf_client=pdf, downloads=app.state.patent_downloads
+        )
+        response = client.post(CHAT_PATH, json={"message": "Скачай три патента"})
+        assert response.status_code == 200
+        results = response.json()["downloads"]
+        assert [item["publication_id"] for item in results] == ["EP1000000A1", "EP2000000A1"]
+        for item in results:
+            assert client.get(item["download_url"]).status_code == 200
 
 
 def test_agent_downloads_second_publication_from_latest_results() -> None:

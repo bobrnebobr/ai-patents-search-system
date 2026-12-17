@@ -78,6 +78,7 @@ async def ml_clients_lifespan(app: Litestar) -> AsyncIterator[None]:
                 settings.agent_timeout_seconds,
                 pdf_client=EpoPdfClient(epo_http, ops),
                 downloads=app.state.patent_downloads,
+                download_timeout_seconds=settings.agent_pdf_timeout_seconds,
             )
         yield
 
