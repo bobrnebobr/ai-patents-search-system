@@ -4,7 +4,6 @@
   "description": "Наблюдаемость задач API и JSONL-источника через RabbitMQ, inference в воркере и сохранение результата.",
   "editable": false,
   "tags": [
-    "lab-5",
     "patents",
     "pipeline"
   ],

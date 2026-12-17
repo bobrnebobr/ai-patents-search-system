@@ -1,4 +1,4 @@
-"""Generate load and verify task outcomes against the live Lab 5 Compose project."""
+"""Generate synthetic patents and exercise task submission, retries, and backpressure."""
 
 import argparse
 import asyncio
@@ -34,7 +34,7 @@ def generate(path: Path, count: int) -> None:
     batch = uuid4().hex[:8]
     with path.open("x", encoding="utf-8") as output:
         for index in range(1, count + 1):
-            output.write(json.dumps(patent(f"LAB5-{batch}-{index}")) + "\n")
+            output.write(json.dumps(patent(f"SYNTHETIC-{batch}-{index}")) + "\n")
     emit({"file": str(path), "records": count, "batch": batch})
 
 
@@ -69,7 +69,8 @@ async def await_result(
 
 
 async def smoke(client: httpx.AsyncClient, timeout_seconds: float, require_mlflow: bool) -> None:
-    task_id, state = await await_result(client, f"LAB5-SMOKE-{uuid4().hex[:8]}", timeout_seconds)
+    publication_id = f"SYNTHETIC-SMOKE-{uuid4().hex[:8]}"
+    task_id, state = await await_result(client, publication_id, timeout_seconds)
     if state["status"] != "DONE":
         raise RuntimeError(f"Task {task_id} reached {state['status']}, expected DONE")
     response = await client.get(f"{TASKS_ROUTE}/{task_id}/result")
@@ -85,7 +86,8 @@ async def smoke(client: httpx.AsyncClient, timeout_seconds: float, require_mlflo
 
 
 async def poison(client: httpx.AsyncClient, timeout_seconds: float, attempts: int) -> None:
-    task_id, state = await await_result(client, f"LAB5-POISON-{uuid4().hex[:8]}", timeout_seconds)
+    publication_id = f"SYNTHETIC-FAIL-{uuid4().hex[:8]}"
+    task_id, state = await await_result(client, publication_id, timeout_seconds)
     if state["status"] != "FAILED" or state["attempts"] != attempts:
         raise RuntimeError(
             f"Task {task_id} reached {state['status']} in {state['attempts']} attempts, "
@@ -103,7 +105,7 @@ async def flood(client: httpx.AsyncClient, duration: float, rate: float) -> None
         if loop.time() >= start + duration:
             break
         await asyncio.sleep(max(0, scheduled - loop.time()))
-        response = await submit(client, "LAB5-HTTP-LOAD")
+        response = await submit(client, "SYNTHETIC-HTTP-LOAD")
         counts[response.status_code] += 1
     emit({"responses": dict(counts)})
     if counts[503] == 0:
@@ -125,12 +127,12 @@ def main() -> None:
     parser.add_argument("--base-url", default="http://127.0.0.1:8000")
     subcommands = parser.add_subparsers(dest="scenario", required=True)
     generator = subcommands.add_parser("generate", help="Write a new JSONL fixture for the source")
-    generator.add_argument("--output", type=Path, default=Path("data/lab5/patents.jsonl"))
+    generator.add_argument("--output", type=Path, default=Path("data/pipeline-input/patents.jsonl"))
     generator.add_argument("--count", type=int, default=256)
     smoke_parser = subcommands.add_parser("smoke", help="Verify successful task processing")
     smoke_parser.add_argument("--timeout", type=float, default=180)
     smoke_parser.add_argument("--require-mlflow", action="store_true")
-    poison_parser = subcommands.add_parser("poison", help="Verify retries with the demo worker")
+    poison_parser = subcommands.add_parser("poison", help="Verify retries and DLQ delivery")
     poison_parser.add_argument("--timeout", type=float, default=45)
     poison_parser.add_argument("--attempts", type=int, default=3)
     flood_parser = subcommands.add_parser("flood", help="Verify HTTP load shedding")
@@ -146,7 +148,7 @@ def main() -> None:
         else:
             asyncio.run(run(args))
     except (RuntimeError, OSError, httpx.HTTPError, TimeoutError) as error:
-        parser.exit(1, f"Lab 5 demo: {error or type(error).__name__}\n")
+        parser.exit(1, f"Patent pipeline check failed: {error or type(error).__name__}\n")
 
 
 if __name__ == "__main__":

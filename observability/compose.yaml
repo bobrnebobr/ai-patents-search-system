@@ -10,7 +10,7 @@ services:
       - /etc/alloy/config.alloy
     environment:
       OBS_PROJECT: "${COMPOSE_PROJECT_NAME}"
-      OBS_ENV: "${OBS_ENV:-lab}"
+      OBS_ENV: "${OBS_ENV:-local}"
       GOMEMLIMIT: 96MiB
     volumes:
       - ./alloy/config.alloy:/etc/alloy/config.alloy:ro
@@ -37,11 +37,11 @@ services:
   otel-collector:
     image: otel/opentelemetry-collector:0.141.0
     profiles: [traces, metrics, observability]
-    command: [--config=/etc/otelcol/lab.yaml]
+    command: [--config=/etc/otelcol/config.yaml]
     environment:
       GOMEMLIMIT: 112MiB
     volumes:
-      - ./otel-collector.yaml:/etc/otelcol/lab.yaml:ro
+      - ./otel-collector.yaml:/etc/otelcol/config.yaml:ro
     mem_limit: 160m
 
   tempo:
@@ -64,14 +64,14 @@ services:
     image: prom/prometheus:v3.8.0
     profiles: [metrics, observability]
     command:
-      - --config.file=/etc/prometheus/lab.yml
+      - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.path=/prometheus
       - --storage.tsdb.retention.time=48h
       - --web.enable-otlp-receiver
     environment:
       GOMEMLIMIT: 240MiB
     volumes:
-      - ./prometheus.yml:/etc/prometheus/lab.yml:ro
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - prometheus-data:/prometheus
     mem_limit: 320m
     healthcheck:

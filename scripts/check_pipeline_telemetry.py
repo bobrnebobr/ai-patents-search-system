@@ -227,7 +227,7 @@ def main() -> None:
     try:
         asyncio.run(run(args))
     except (RuntimeError, httpx.HTTPError) as error:
-        parser.exit(1, f"Lab 5 verification: {error}\n")
+        parser.exit(1, f"Pipeline telemetry check failed: {error}\n")
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""Run the real worker's delivery and database path with controlled inference for Lab 5."""
+"""Run the classification worker with deterministic inference and controlled failures."""
 
 import asyncio
 from time import sleep
@@ -11,9 +11,9 @@ from src.schemas import Patent, PatentLabel, TaskResult
 from src.worker import build_worker
 
 
-class DemoClassifier:
-    model_uri = "demo://lab5/classifier@fixture"
-    model_versions: ClassVar = {"classifier": "demo://lab5/classifier/1"}
+class SyntheticClassifier:
+    model_uri = "demo://synthetic/classifier@fixture"
+    model_versions: ClassVar = {"classifier": "demo://synthetic/classifier/1"}
     model_aliases: ClassVar = {"classifier": "fixture"}
 
     def __init__(self, settings: Settings) -> None:
@@ -21,8 +21,8 @@ class DemoClassifier:
 
     def predict(self, patents: list[Patent]) -> list[PatentLabel]:
         sleep(self.delay)
-        if any(patent.patent_id.startswith("LAB5-POISON-") for patent in patents):
-            raise RuntimeError("Controlled inference failure for the Lab 5 dead-letter demo")
+        if any(patent.patent_id.startswith("SYNTHETIC-FAIL-") for patent in patents):
+            raise RuntimeError("Controlled inference failure for the retry and DLQ check")
         return [PatentLabel(patent_id=patent.patent_id, label="relevant") for patent in patents]
 
 
@@ -31,21 +31,21 @@ class NoIndexEncoder:
         pass
 
     def encode_documents(self, _documents: list[tuple[str, str]]) -> np.ndarray:
-        raise RuntimeError("The Lab 5 fixture worker only classifies patents")
+        raise RuntimeError("The synthetic worker only classifies patents")
 
 
-class DemoResultStore:
+class SyntheticResultStore:
     def __init__(self, _settings: Settings) -> None:
         pass
 
     def put(self, result: TaskResult) -> str:
-        return f"demo://lab5/results/{result.task_id}"
+        return f"demo://synthetic/results/{result.task_id}"
 
 
 if __name__ == "__main__":
     app, _broker = build_worker(
-        model_factory=DemoClassifier,
+        model_factory=SyntheticClassifier,
         index_encoder_factory=NoIndexEncoder,
-        store_factory=DemoResultStore,
+        store_factory=SyntheticResultStore,
     )
     asyncio.run(app.run())

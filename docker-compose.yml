@@ -15,7 +15,7 @@ x-telemetry: &telemetry
   OTEL_METRICS_EXPORTER: "${OTEL_METRICS_EXPORTER:-otlp}"
   OTEL_TRACES_SAMPLER: "${OTEL_TRACES_SAMPLER:-parentbased_always_on}"
   OTEL_TRACES_SAMPLER_ARG: "${OTEL_TRACES_SAMPLER_ARG:-}"
-  OTEL_RESOURCE_ATTRIBUTES: "${OTEL_RESOURCE_ATTRIBUTES:-deployment.environment.name=lab}"
+  OTEL_RESOURCE_ATTRIBUTES: "${OTEL_RESOURCE_ATTRIBUTES:-deployment.environment.name=local}"
   OTEL_EXPORTER_OTLP_TIMEOUT: "${OTEL_EXPORTER_OTLP_TIMEOUT:-2}"
   OTEL_METRIC_EXPORT_INTERVAL: "${OTEL_METRIC_EXPORT_INTERVAL:-2000}"
   OTEL_METRIC_EXPORT_TIMEOUT: "${OTEL_METRIC_EXPORT_TIMEOUT:-2000}"
@@ -257,7 +257,7 @@ services:
       - ai-patent-search-network
       - default
     volumes:
-      - ./data/lab5:/input:ro
+      - ./data/pipeline-input:/input:ro
 
   scheduler:
     <<: *epo-importer

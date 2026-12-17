@@ -1,4 +1,4 @@
-# Лабораторная №5. Наблюдаемость конвейера
+# Наблюдаемость патентного конвейера
 
 Стенд показывает путь задачи `CLASSIFY_PATENTS`: HTTP `POST /api/v1/tasks` или пакетный
 JSONL-источник → RabbitMQ → FastStream worker → inference → результат в PostgreSQL и S3.
@@ -7,8 +7,8 @@ JSONL-источник → RabbitMQ → FastStream worker → inference → ре
 ## Запуск
 
 Обычный `docker compose up -d` запускает приложение и его зависимости. JSON-логи идут
-в stdout, SDK отключён по умолчанию. Изолированный проект `patent-lab5` удобен для
-демонстрации с чистой базой и брокером. Перед запуском проверьте свободные порты.
+в stdout, SDK отключён по умолчанию. Для проверок используйте отдельный проект Compose
+с собственной базой и брокером. Перед запуском проверьте свободные порты.
 
 ```bash
 export OTEL_SDK_DISABLED=false
@@ -39,12 +39,12 @@ export RABBITMQ_MANAGEMENT_PORT=15683 GRAFANA_PORT=13000
 ### Проверка модели из MLflow
 
 Подготовьте веса для `worker` через `make search-models` и настройте `MLFLOW_*`, `S3_*`.
-Для записи результата используйте выделенный бакет лабы. Настройки модели
+Для записи результата используйте выделенный тестовый бакет. Настройки модели
 `ENCODER_MODEL_URI` и `CLASSIFIER_MODEL_URI` должны указывать на доступные alias.
 
 ```bash
-docker compose -p patent-lab5 --profile observability up -d --build
-uv run python -m scripts.lab5_demo --base-url http://127.0.0.1:18000 smoke --require-mlflow
+docker compose -p patent-observability --profile observability up -d --build
+uv run python -m scripts.exercise_patent_pipeline --base-url http://127.0.0.1:18000 smoke --require-mlflow
 ```
 
 Успешный прогон возвращает `task_id` и точные версии моделей. Найдите этот ID в Loki, затем откройте
@@ -58,17 +58,16 @@ uv run python -m scripts.lab5_demo --base-url http://127.0.0.1:18000 smoke --req
 бенчмарком качества или скорости модели MLflow.
 
 ```bash
-dc() { docker compose -p patent-lab5 -f docker-compose.yml -f observability/demo/compose.yaml --profile observability "$@"; }
-dc down -v
+dc() { docker compose -p patent-pipeline-load -f docker-compose.yml -f observability/compose.load-test.yaml --profile observability "$@"; }
 dc up -d --build
-uv run python -m scripts.lab5_demo generate --output data/lab5/defense.jsonl --count 256
-dc --profile source build source
-dc run --no-deps -e SOURCE_RUN_ID=defense source /input/defense.jsonl
+uv run python -m scripts.exercise_patent_pipeline generate --count 256
+dc run --build --no-deps -e SOURCE_RUN_ID=load-test source
 ```
 
-Команды `down -v` выше относятся только к отдельному демонстрационному проекту.
-Генератор создаёт новый файл, для повторного прогона используйте другое имя.
-Источник оставляет завершившийся контейнер до снятия логов Alloy.
+Генератор пишет в `data/pipeline-input/patents.jsonl`. Для повторного прогона передайте
+новое имя через `generate --output data/pipeline-input/<файл>.jsonl` и укажите
+`source /input/<файл>.jsonl` в `dc run`. Сохраните завершившийся контейнер источника,
+чтобы Alloy успел собрать его логи.
 
 Откройте Grafana по адресу `http://127.0.0.1:13000`, логин `admin`, пароль из
 `GRAFANA_ADMIN_PASSWORD`. Дашборд «Конвейер» и алерты появятся автоматически.
@@ -84,10 +83,10 @@ dc run --no-deps -e SOURCE_RUN_ID=defense source /input/defense.jsonl
 3. Под нагрузкой выполните `dc stop worker` для демонстрации graceful shutdown,
    либо остановите одну реплику через `docker stop` по её имени. Сопоставьте логи
    `shutdown` и завершение задач, которые реплика уже получила. Затем восстановите worker.
-4. Вызовите `uv run python -m scripts.lab5_demo --base-url http://127.0.0.1:18000 flood`.
+4. Вызовите `uv run python -m scripts.exercise_patent_pipeline --base-url http://127.0.0.1:18000 flood`.
    В ответе будет число `503`. Сопоставьте время с панелью HTTP и откройте трейс отказа.
 5. После освобождения места вызовите
-   `uv run python -m scripts.lab5_demo --base-url http://127.0.0.1:18000 poison`.
+   `uv run python -m scripts.exercise_patent_pipeline --base-url http://127.0.0.1:18000 poison`.
    Задача валидна, но модель управляемо падает. По её ID найдите попытки и reject,
    в Grafana покажите наличие сообщения в DLQ и дождитесь Firing.
 6. Выполните `dc stop otel-collector` и повторите `smoke` после освобождения очереди. Задача должна завершиться.
@@ -99,14 +98,14 @@ dc run --no-deps -e SOURCE_RUN_ID=defense source /input/defense.jsonl
 Проверка provisioning, скрейпа RabbitMQ и дерева спанов по конкретной задаче:
 
 ```bash
-uv run python -m scripts.check_lab5_observability --grafana-url http://127.0.0.1:13000 --task-id YOUR_TASK_ID
+uv run python -m scripts.check_pipeline_telemetry --grafana-url http://127.0.0.1:13000 --task-id YOUR_TASK_ID
 ```
 
 Если пароль Grafana задан в `.env`, перед проверкой передайте его через переменную
 `GRAFANA_ADMIN_PASSWORD` в окружении команды. Скрипт использует `admin` по умолчанию.
 
 - История задачи в Loki: `{service=~".+"} | json | task_id="<uuid>"`.
-- История пакетного прогона: `{service=~".+"} | json | run_id="defense"`.
+- История пакетного прогона: `{service=~".+"} | json | run_id="load-test"`.
 - Ошибки за 15 минут: `{level=~"ERROR|CRITICAL"}` с окном `Last 15 minutes`.
 - Из лога откройте ссылку Trace. В Tempo откройте Logs for this span, чтобы вернуться
   к логам с тем же `trace_id`. Поля `task_id`, `trace_id`, `span_id` и `run_id`

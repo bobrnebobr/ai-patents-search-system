@@ -57,10 +57,10 @@ loki.process "pipeline" {
     values = ["service", "level", "env"]
   }
 
-  forward_to = [loki.write.lab.receiver]
+  forward_to = [loki.write.pipeline.receiver]
 }
 
-loki.write "lab" {
+loki.write "pipeline" {
   endpoint {
     url = "http://loki:3100/loki/api/v1/push"
   }
