@@ -2,7 +2,7 @@ import re
 from typing import Annotated, Literal, Self
 from urllib.parse import urlsplit
 
-from pydantic import AliasChoices, Field, SecretStr, StringConstraints, model_validator
+from pydantic import AliasChoices, AnyHttpUrl, Field, SecretStr, StringConstraints, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -20,6 +20,12 @@ class Settings(BaseSettings):
     rerank_candidates: int = Field(default=30, ge=1, le=100)
     encoder_batch_size: int = Field(default=8, ge=1)
     mlserver_timeout: float = Field(default=60.0, gt=0)
+
+    agent_llm_base_url: AnyHttpUrl | Literal[""] = ""
+    agent_llm_model: str = ""
+    agent_llm_api_key: SecretStr = SecretStr("")
+    agent_timeout_seconds: float = Field(default=45.0, gt=0)
+    agent_pdf_timeout_seconds: float = Field(default=900.0, gt=0)
 
     qdrant_url: str = "http://localhost"
     qdrant_port: int | None = Field(default=None, ge=1, le=65535)

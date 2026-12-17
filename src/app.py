@@ -8,6 +8,7 @@ from litestar.middleware import DefineMiddleware
 from litestar.types import ASGIApp, Receive, Scope, Send
 from loguru import logger
 
+from src.api.agent import agent_chat, agent_download
 from src.api.exception_handlers import EXCEPTION_HANDLERS
 from src.api.health import health, healthz, readyz
 from src.api.ml import MLController
@@ -84,6 +85,8 @@ def create_app(
             health,
             version,
             MLController,
+            agent_chat,
+            agent_download,
             process_patents,
             submit_task,
             task_metrics,
