@@ -1,0 +1,67 @@
+discovery.docker "project" {
+  host             = "unix:///var/run/docker.sock"
+  refresh_interval = "2s"
+
+  filter {
+    name   = "label"
+    values = ["com.docker.compose.project=" + sys.env("OBS_PROJECT")]
+  }
+}
+
+discovery.relabel "pipeline" {
+  targets = discovery.docker.project.targets
+
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+    regex         = "app|worker|source|scheduler|epo-sync"
+    action        = "keep"
+  }
+
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+    target_label  = "service"
+  }
+}
+
+loki.source.docker "pipeline" {
+  host             = "unix:///var/run/docker.sock"
+  targets          = discovery.relabel.pipeline.output
+  refresh_interval = "2s"
+  forward_to       = [loki.process.pipeline.receiver]
+}
+
+loki.process "pipeline" {
+  stage.static_labels {
+    values = {
+      env = sys.env("OBS_ENV"),
+    }
+  }
+
+  stage.json {
+    expressions = {
+      service = "service",
+      level   = "level",
+      env     = "env",
+    }
+  }
+
+  stage.labels {
+    values = {
+      service = "",
+      level   = "",
+      env     = "",
+    }
+  }
+
+  stage.label_keep {
+    values = ["service", "level", "env"]
+  }
+
+  forward_to = [loki.write.pipeline.receiver]
+}
+
+loki.write "pipeline" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+  }
+}

@@ -15,9 +15,12 @@ dependencies = [
     "litestar>=2.24.0",
     "loguru>=0.7.3",
     "mlflow>=3.16.1",
+    "opentelemetry-exporter-otlp-proto-http>=1.46.1,<2",
+    "opentelemetry-sdk>=1.46.1,<2",
     "pandas>=3.0.6",
     "polars>=2.0.0",
     "pyarrow>=25.0.1",
+    "psutil>=7,<8",
     "pydantic-ai-slim[openai]",
     "pydantic-settings>=2.15.0",
     "pypdf>=6,<8",
@@ -35,6 +38,9 @@ pipeline = [
     "asyncpg>=0.31.0",
     "faststream[rabbit]>=0.6,<0.7",
     "loguru>=0.7.3",
+    "opentelemetry-exporter-otlp-proto-http>=1.46.1,<2",
+    "opentelemetry-sdk>=1.46.1,<2",
+    "psutil>=7,<8",
     "pydantic-settings>=2.15.0",
 ]
 backend = [

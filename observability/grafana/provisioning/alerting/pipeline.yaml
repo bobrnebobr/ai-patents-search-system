@@ -1,0 +1,86 @@
+apiVersion: 1
+
+groups:
+  - orgId: 1
+    name: pipeline
+    folder: Patent Radar
+    interval: 10s
+    rules:
+      - uid: patent-queue-saturated
+        title: Очередь заполнена выше 90%
+        condition: B
+        for: 1m
+        noDataState: OK
+        execErrState: Error
+        dashboardUid: patent-pipeline
+        panelId: 1
+        annotations:
+          summary: Глубина очереди ready остаётся выше 90% лимита более минуты.
+          description: Минутная выдержка пропускает короткие всплески и отражает устойчивое противодавление.
+        labels:
+          severity: warning
+        data:
+          - refId: A
+            relativeTimeRange: {from: 300, to: 0}
+            datasourceUid: pipeline-metrics
+            model:
+              datasource: {type: prometheus, uid: pipeline-metrics}
+              expr: >-
+                max by (queue) (rabbitmq_detailed_queue_messages_ready)
+                / on (queue) (max by (queue) (patent_queue_limit) > 0)
+              instant: true
+              range: false
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              datasource: {type: __expr__, uid: __expr__}
+              type: threshold
+              expression: A
+              conditions:
+                - type: query
+                  evaluator: {type: gt, params: [0.9]}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {type: last, params: []}
+              refId: B
+      - uid: patent-dlq-not-empty
+        title: В DLQ появились задачи
+        condition: B
+        for: 20s
+        noDataState: OK
+        execErrState: Error
+        dashboardUid: patent-pipeline
+        panelId: 2
+        annotations:
+          summary: В очереди ошибок есть сообщения, требующие разбора.
+          description: Даже одна задача означает окончательный отказ. Короткая выдержка убирает дребезг при разборе очереди.
+        labels:
+          severity: warning
+        data:
+          - refId: A
+            relativeTimeRange: {from: 300, to: 0}
+            datasourceUid: pipeline-metrics
+            model:
+              datasource: {type: prometheus, uid: pipeline-metrics}
+              expr: >-
+                max by (queue) (rabbitmq_detailed_queue_messages)
+                and on (queue) max by (queue) (patent_queue_info{role="dlq"})
+              instant: true
+              range: false
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              datasource: {type: __expr__, uid: __expr__}
+              type: threshold
+              expression: A
+              conditions:
+                - type: query
+                  evaluator: {type: gt, params: [0]}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {type: last, params: []}
+              refId: B

@@ -34,6 +34,8 @@ class TaskPublication:
     async def stage(self, message: TaskMessage, delay: float) -> tuple[bool, bool]:
         body = message.model_dump(mode="json", exclude={"created_at", "task_id"})
         fingerprint = sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
+        payload = message.model_dump(mode="json")
+        payload["_publish_headers"] = message.publish_headers()
         inserted = await self.conn.fetchval(
             """
             INSERT INTO pipeline_tasks (
@@ -46,7 +48,7 @@ class TaskPublication:
             message.task_type,
             message.created_at,
             fingerprint,
-            message.model_dump_json(),
+            json.dumps(payload),
             delay,
         )
         if inserted:
@@ -54,7 +56,7 @@ class TaskPublication:
 
         record = await self.conn.fetchrow(
             """
-            SELECT message_fingerprint, task_type,
+            SELECT message_fingerprint, task_type, publish_payload,
                    (status='PENDING' AND publish_payload IS NOT NULL) AS needs_publish
             FROM pipeline_tasks WHERE task_id=$1
             """,
@@ -65,6 +67,10 @@ class TaskPublication:
             fingerprint,
         ):
             raise TaskConflictError("task ID is already associated with another request")
+        if record["needs_publish"] and record["publish_payload"]:
+            saved_message = self._decode_payload(record["publish_payload"])
+            message.remember_publish_headers(saved_message.publish_headers())
+            message.created_at = saved_message.created_at
         return False, record["needs_publish"]
 
     async def due_message(self) -> TaskMessage | None:
@@ -75,7 +81,15 @@ class TaskPublication:
             """,
             self.task_id,
         )
-        return TaskMessage.model_validate_json(payload) if payload else None
+        return self._decode_payload(payload) if payload else None
+
+    @staticmethod
+    def _decode_payload(payload: str) -> TaskMessage:
+        data = json.loads(payload)
+        headers = data.pop("_publish_headers", {})
+        message = TaskMessage.model_validate(data)
+        message.remember_publish_headers(headers)
+        return message
 
     async def confirm(self) -> None:
         await self.conn.execute(

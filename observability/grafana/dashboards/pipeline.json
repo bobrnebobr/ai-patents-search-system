@@ -1,0 +1,700 @@
+{
+  "uid": "patent-pipeline",
+  "title": "Конвейер",
+  "description": "Наблюдаемость задач API и JSONL-источника через RabbitMQ, inference в воркере и сохранение результата.",
+  "editable": false,
+  "tags": [
+    "patents",
+    "pipeline"
+  ],
+  "schemaVersion": 41,
+  "version": 1,
+  "refresh": "5s",
+  "timezone": "browser",
+  "time": {
+    "from": "now-15m",
+    "to": "now"
+  },
+  "templating": {
+    "list": [
+      {
+        "name": "worker",
+        "label": "Воркер",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "pipeline-metrics"
+        },
+        "query": "label_values(patent_process_resident_memory_bytes{service_name=\"patent-worker\"}, service_instance_id)",
+        "refresh": 2,
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": "All",
+          "value": "$__all"
+        }
+      },
+      {
+        "name": "service",
+        "label": "Сервис в логах",
+        "type": "query",
+        "datasource": {
+          "type": "loki",
+          "uid": "pipeline-logs"
+        },
+        "query": "label_values(service)",
+        "refresh": 2,
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".+",
+        "current": {
+          "selected": true,
+          "text": "All",
+          "value": "$__all"
+        }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Глубина рабочей очереди",
+      "description": "Ready участвуют в ограничении x-max-length. Unacked уже выданы воркерам. Quorum queue может кратковременно принять сообщения сверх порога.",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pipeline-metrics"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 16,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (queue) (rabbitmq_detailed_queue_messages_ready) and on (queue) max by (queue) (patent_queue_info{role=\"tasks\"})",
+          "legendFormat": "ready · {{queue}}",
+          "range": true
+        },
+        {
+          "refId": "B",
+          "expr": "max by (queue) (rabbitmq_detailed_queue_messages_unacked) and on (queue) max by (queue) (patent_queue_info{role=\"tasks\"})",
+          "legendFormat": "unacked · {{queue}}",
+          "range": true
+        },
+        {
+          "refId": "C",
+          "expr": "max by (queue) (patent_queue_limit)",
+          "legendFormat": "лимит · {{queue}}",
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Сообщения в DLQ",
+      "description": "Глубина измеряется самим RabbitMQ и включает ready и unacked.",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pipeline-metrics"
+      },
+      "gridPos": {
+        "x": 16,
+        "y": 0,
+        "w": 8,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (queue) (rabbitmq_detailed_queue_messages) and on (queue) max by (queue) (patent_queue_info{role=\"dlq\"})",
+          "legendFormat": "{{queue}}",
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Скорость источника и воркеров",
+      "description": "Сравнивайте после прогрева и пока источник работает. В завершения входят только успешные задачи.",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pipeline-metrics"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 16,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0,
+          "custom": {
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(patent_source_published_total[$__rate_interval]))",
+          "legendFormat": "источник · опубликовано",
+          "range": true
+        },
+        {
+          "refId": "B",
+          "expr": "sum(rate(patent_worker_tasks_total{outcome=\"ok\"}[$__rate_interval]))",
+          "legendFormat": "воркеры · всего",
+          "range": true
+        },
+        {
+          "refId": "C",
+          "expr": "sum by (service_instance_id) (rate(patent_worker_tasks_total{outcome=\"ok\",service_instance_id=~\"$worker\"}[$__rate_interval]))",
+          "legendFormat": "worker {{service_instance_id}}",
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Задач в работе",
+      "description": "Число задач, которые обслуживает каждый выбранный воркер.",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pipeline-metrics"
+      },
+      "gridPos": {
+        "x": 16,
+        "y": 8,
+        "w": 8,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (service_instance_id) (patent_worker_in_progress{service_instance_id=~\"$worker\"})",
+          "legendFormat": "{{service_instance_id}}",
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Длительность inference",
+      "description": "Перцентили рассчитаны по объединённым бакетам выбранных воркеров.",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pipeline-metrics"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "custom": {
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.5, sum by (le) (rate(patent_worker_inference_duration_seconds_bucket{service_instance_id=~\"$worker\"}[$__rate_interval])))",
+          "legendFormat": "p50",
+          "range": true
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(patent_worker_inference_duration_seconds_bucket{service_instance_id=~\"$worker\"}[$__rate_interval])))",
+          "legendFormat": "p95",
+          "range": true
+        },
+        {
+          "refId": "C",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(patent_worker_inference_duration_seconds_bucket{service_instance_id=~\"$worker\"}[$__rate_interval])))",
+          "legendFormat": "p99",
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Длительность ответа API",
+      "description": "Перцентили для POST /api/v1/tasks.",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pipeline-metrics"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "custom": {
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.5, sum by (le) (rate(patent_api_request_duration_seconds_bucket{route=\"/api/v1/tasks\",method=\"POST\"}[$__rate_interval])))",
+          "legendFormat": "p50",
+          "range": true
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(patent_api_request_duration_seconds_bucket{route=\"/api/v1/tasks\",method=\"POST\"}[$__rate_interval])))",
+          "legendFormat": "p95",
+          "range": true
+        },
+        {
+          "refId": "C",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(patent_api_request_duration_seconds_bucket{route=\"/api/v1/tasks\",method=\"POST\"}[$__rate_interval])))",
+          "legendFormat": "p99",
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "title": "RSS процессов",
+      "description": "Память процессов источника и воркеров в MiB. Источник перестаёт отправлять метрики после завершения.",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pipeline-metrics"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "min": 0,
+          "custom": {
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (service_name, service_instance_id) (patent_process_resident_memory_bytes{service_name=\"patent-source\"})",
+          "legendFormat": "source {{service_instance_id}}",
+          "range": true
+        },
+        {
+          "refId": "B",
+          "expr": "max by (service_name, service_instance_id) (patent_process_resident_memory_bytes{service_name=\"patent-worker\",service_instance_id=~\"$worker\"})",
+          "legendFormat": "worker {{service_instance_id}}",
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "title": "Доля HTTP 503",
+      "description": "Доля среди POST /api/v1/tasks. При отсутствии запросов график пуст.",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pipeline-metrics"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "custom": {
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(sum(rate(patent_api_requests_total{route=\"/api/v1/tasks\",method=\"POST\",status_code=\"503\"}[$__rate_interval])) or 0 * sum(rate(patent_api_requests_total{route=\"/api/v1/tasks\",method=\"POST\"}[$__rate_interval]))) / (sum(rate(patent_api_requests_total{route=\"/api/v1/tasks\",method=\"POST\"}[$__rate_interval])) > 0)",
+          "legendFormat": "503",
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "title": "NACK и повторные доставки",
+      "description": "При насыщении источник получает NACK. Повторные доставки воркера показывают обработку ошибок уже принятых задач.",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pipeline-metrics"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 32,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0,
+          "custom": {
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(patent_source_nacks_total[$__rate_interval]))",
+          "legendFormat": "NACK источника",
+          "range": true
+        },
+        {
+          "refId": "B",
+          "expr": "sum(rate(patent_worker_redeliveries_total{service_instance_id=~\"$worker\"}[$__rate_interval]))",
+          "legendFormat": "повторные доставки",
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "title": "Ожидание источника",
+      "description": "Сколько секунд источник потратил на паузы после отказов за выбранный период усреднения.",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pipeline-metrics"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 32,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "custom": {
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(increase(patent_source_wait_seconds_sum[$__rate_interval]))",
+          "legendFormat": "время ожидания за окно $__rate_interval",
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "title": "SLO задач за последние 5 минут",
+      "description": "Доля успешно завершившихся в пределах порога среди всех завершённых задач, включая ошибки. Порог должен совпадать с TASK_SLO_SECONDS в приложении.",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pipeline-metrics"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 40,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "custom": {
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(sum(increase(patent_task_duration_seconds_bucket{outcome=\"ok\"}[5m]) and on (le, service_instance_id) patent_task_slo_info) or 0 * sum(increase(patent_task_duration_seconds_count[5m]))) / (sum(increase(patent_task_duration_seconds_count[5m])) > 0)",
+          "legendFormat": "успешно за время ≤ TASK_SLO_SECONDS",
+          "range": true
+        },
+        {
+          "refId": "B",
+          "expr": "vector(0.99)",
+          "legendFormat": "цель SLO 99%",
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "title": "Ошибки воркеров",
+      "description": "Ошибка каждой попытки и окончательный отказ показаны отдельно.",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pipeline-metrics"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 40,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0,
+          "custom": {
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (outcome) (rate(patent_worker_tasks_total{outcome=~\"error|dlq\",service_instance_id=~\"$worker\"}[$__rate_interval]))",
+          "legendFormat": "{{outcome}}",
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "title": "Последние ошибки конвейера",
+      "description": "Из записи с trace_id можно открыть трейс. Выберите сервис, чтобы сузить список.",
+      "type": "logs",
+      "datasource": {
+        "type": "loki",
+        "uid": "pipeline-logs"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 48,
+        "w": 24,
+        "h": 10
+      },
+      "options": {
+        "showTime": true,
+        "showLabels": false,
+        "showCommonLabels": false,
+        "wrapLogMessage": true,
+        "enableLogDetails": true,
+        "sortOrder": "Descending"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "{service=~\"$service\",level=~\"(?i)error|critical\"}",
+          "queryType": "range",
+          "maxLines": 100
+        }
+      ]
+    }
+  ]
+}

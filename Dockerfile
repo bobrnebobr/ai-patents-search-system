@@ -26,6 +26,9 @@ RUN --mount=type=cache,target=/root/.cache/uv uv sync --locked --only-group work
 FROM dependency-builder AS importer-dependencies
 RUN --mount=type=cache,target=/root/.cache/uv uv sync --locked --only-group importer
 
+FROM dependency-builder AS source-dependencies
+RUN --mount=type=cache,target=/root/.cache/uv uv sync --locked --only-group pipeline
+
 FROM dependency-builder AS inference-dependencies
 RUN --mount=type=cache,target=/root/.cache/uv uv sync --locked --only-group inference
 
@@ -43,13 +46,20 @@ ENV XDG_CACHE_HOME=/var/cache/patent-radar \
 COPY --from=worker-dependencies /opt/venv /opt/venv
 COPY src/ ./src/
 USER appuser
-CMD ["faststream", "run", "src.worker:app"]
+CMD ["python", "-m", "src.worker"]
 
 FROM python-base AS importer
 COPY --from=importer-dependencies /opt/venv /opt/venv
 COPY src/ ./src/
 USER appuser
 CMD ["python", "-m", "src.jobs.sync_epo"]
+
+FROM python-base AS source
+COPY --from=source-dependencies /opt/venv /opt/venv
+COPY src/ ./src/
+COPY scripts/publish_patents.py ./scripts/
+USER appuser
+ENTRYPOINT ["python", "-m", "scripts.publish_patents"]
 
 FROM python-base AS inference
 RUN apt-get update \
@@ -73,4 +83,4 @@ USER appuser
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 --start-period=10s \
     CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"
-CMD ["uvicorn", "src.app:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]
+CMD ["python", "-m", "src.app"]

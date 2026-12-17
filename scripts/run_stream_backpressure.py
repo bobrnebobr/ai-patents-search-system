@@ -91,6 +91,22 @@ def events(path: Path) -> dict[str, set[str]]:
     return result
 
 
+def source_totals(path: Path) -> tuple[int, int] | None:
+    output = path.read_text(encoding="utf-8")
+    for line in reversed(output.splitlines()):
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(entry, dict) and entry.get("event") == "source.complete":
+            return int(entry["published"]), int(entry["retries"])
+
+    match = SUMMARY_LINE.search(output)
+    if match is not None:
+        return int(match[1]), int(match[2])
+    return None
+
+
 async def stop_processes(processes: list[subprocess.Popen[bytes]]) -> None:
     for process in processes:
         if process.poll() is None:
@@ -213,10 +229,10 @@ async def measure(
                         filled_at = elapsed, counts["accepted"], counts["done"]
                     if not source_running and not source_seconds:
                         source_seconds = elapsed
-                        totals = SUMMARY_LINE.search(source_log.read_text(encoding="utf-8"))
+                        totals = source_totals(source_log)
                         if source.returncode or totals is None:
                             raise RuntimeError(f"{name}: the JSONL source failed")
-                        accepted_final, retries = map(int, totals.groups())
+                        accepted_final, retries = totals
                         if accepted_final != args.expected_count:
                             raise RuntimeError(
                                 f"{name}: the source did not publish every input record"
@@ -383,6 +399,8 @@ def main() -> None:
                 "WORKER_CONCURRENCY": "1",
                 "WORKER_GRACEFUL_TIMEOUT": "10",
                 "RETRY_AFTER_SECONDS": "1",
+                "LOG_LEVEL": "INFO",
+                "OTEL_SDK_DISABLED": "true",
             }
             subprocess.run(
                 [sys.executable, "-m", "alembic", "upgrade", "head"], env=env, check=True

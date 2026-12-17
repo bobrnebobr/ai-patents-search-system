@@ -1,6 +1,5 @@
 import argparse
 import asyncio
-import logging
 import sys
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager, closing
@@ -11,6 +10,7 @@ import httpx
 from src.clients.epo import EpoChallengeError, EpoClient, EpoError
 from src.clients.s3 import S3Archive
 from src.config import Settings
+from src.logging_config import setup_logging
 from src.messaging.broker import PipelineRuntime
 from src.repositories.import_runs import ImportRuns
 from src.repositories.postgres import connect
@@ -23,6 +23,7 @@ from src.services.ingestion import (
     manual_range,
     resolve_import_start,
 )
+from src.telemetry import start_telemetry
 
 
 def _epo_credentials(settings: Settings) -> tuple[str, str]:
@@ -104,10 +105,10 @@ def main() -> None:
     if args.check and (args.start is not None or args.end is not None):
         parser.error("--check cannot be combined with --from or --to")
     settings = Settings()
+    telemetry = None
     if not args.check:
-        logging.basicConfig(
-            level=settings.log_level.upper(), format="%(asctime)s %(levelname)s %(message)s"
-        )
+        setup_logging(settings.log_level, "epo-sync")
+        telemetry = start_telemetry("epo-sync")
     try:
         if args.check:
             try:
@@ -142,6 +143,9 @@ def main() -> None:
             asyncio.run(synchronize(settings, start, end, scheduled=False))
     except KeyboardInterrupt:
         raise SystemExit(130) from None
+    finally:
+        if telemetry is not None:
+            telemetry.close()
 
 
 if __name__ == "__main__":

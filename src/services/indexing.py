@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import json
 from concurrent.futures import Executor
+from contextvars import copy_context
 from typing import Any, Protocol
 from uuid import UUID, uuid5
 
@@ -16,6 +17,7 @@ from src.schemas.indexing import (
     validate_specter_collection,
 )
 from src.schemas.patents import PAYLOAD_FIELDS, input_payload
+from src.telemetry import inference_span
 
 INDEX_BATCH_SIZE = 128
 
@@ -56,6 +58,10 @@ class PatentIndexer:
         await self.storage.close()
 
     encoder_version = SPECTER_ENCODER_VERSION
+
+    def _encode_documents(self, documents: list[tuple[str, str]]) -> np.ndarray:
+        with inference_span({"model.encoder.version": self.encoder_version}):
+            return self.model.encode_documents(documents)
 
     async def collection_namespace(self) -> UUID:
         if not self.collection:
@@ -144,7 +150,7 @@ class PatentIndexer:
         if upserts:
             documents = [(row["title"], row["abstract"]) for row in upserts.values()]
             vectors = await asyncio.get_running_loop().run_in_executor(
-                executor, self.model.encode_documents, documents
+                executor, copy_context().run, self._encode_documents, documents
             )
             if (
                 vectors.shape != (len(upserts), SPECTER_DIMENSION)

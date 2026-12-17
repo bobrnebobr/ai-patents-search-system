@@ -83,7 +83,9 @@ class TaskService:
                 "task publish could not be confirmed", task_id=message.task_id
             ) from error
         except QueueFullError as error:
-            raise TaskUnavailableError("pipeline is overloaded; retry later") from error
+            raise TaskUnavailableError(
+                "pipeline is overloaded; retry later", task_id=message.task_id
+            ) from error
         except RepositoryConflictError as error:
             raise TaskConflictError(str(error)) from error
         except DATABASE_ERRORS as error:

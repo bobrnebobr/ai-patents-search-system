@@ -13,5 +13,7 @@
 !ml/models/*/model-settings.json
 !src/
 !src/**
+!scripts/
+!scripts/publish_patents.py
 **/__pycache__/
 **/*.py[cod]
