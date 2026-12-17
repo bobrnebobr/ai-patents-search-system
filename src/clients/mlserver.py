@@ -3,102 +3,81 @@ from urllib.parse import quote
 
 import httpx
 
-from src.clients.errors import UpstreamError
-from src.schemas import PatentClassification
+from src.clients.errors import (
+    UpstreamBadResponseError,
+    UpstreamTimeoutError,
+    UpstreamUnavailableError,
+)
+from src.schemas.indexing import SPECTER_DIMENSION
+from src.schemas.search import PatentMatch
 
 
-async def _infer(http: httpx.AsyncClient, model_name: str, payload: dict) -> httpx.Response:
+async def _infer(http: httpx.AsyncClient, model_name: str, inputs: list[dict]) -> httpx.Response:
     try:
-        response = await http.post(f"/v2/models/{quote(model_name, safe='')}/infer", json=payload)
+        response = await http.post(
+            f"/v2/models/{quote(model_name, safe='')}/infer", json={"inputs": inputs}
+        )
         response.raise_for_status()
         return response
     except httpx.TimeoutException as exc:
-        raise UpstreamError("MLServer request timed out", 504) from exc
+        raise UpstreamTimeoutError("MLServer request timed out") from exc
     except httpx.RequestError as exc:
-        raise UpstreamError("MLServer is unavailable", 503) from exc
+        raise UpstreamUnavailableError("MLServer is unavailable") from exc
     except httpx.HTTPStatusError as exc:
-        status = 503 if response.status_code in (404, 503) else 502
-        raise UpstreamError("MLServer inference failed", status) from exc
+        error_type = (
+            UpstreamUnavailableError
+            if exc.response.status_code in (404, 503)
+            else UpstreamBadResponseError
+        )
+        raise error_type("MLServer inference failed") from exc
 
 
-class MLServerClient:
-    def __init__(self, http: httpx.AsyncClient, model_name: str, *, batch_size: int = 8) -> None:
-        self.http = http
-        self.model_name = model_name
-        self.batch_size = batch_size
-
-    async def encode(self, text: str) -> list[float]:
-        return (await self.encode_batch([text]))[0]
-
-    async def encode_batch(self, texts: list[str]) -> list[list[float]]:
-        vectors = []
-        for start in range(0, len(texts), self.batch_size):
-            vectors.extend(await self._encode_batch(texts[start : start + self.batch_size]))
-        return vectors
-
-    async def _encode_batch(self, texts: list[str]) -> list[list[float]]:
-        request = {
-            "parameters": {"content_type": "pd"},
-            "inputs": [
-                {
-                    "name": "text",
-                    "shape": [len(texts)],
-                    "datatype": "BYTES",
-                    "parameters": {"content_type": "str"},
-                    "data": texts,
-                }
-            ],
-        }
-        response = await _infer(self.http, self.model_name, request)
-        try:
-            output = response.json()["outputs"][0]
-            vector = [float(value) for value in output["data"]]
-            if output["shape"] != [len(texts), 1024] or len(vector) != len(texts) * 1024:
-                raise ValueError("Unexpected embedding shape")
-            if not all(math.isfinite(value) for value in vector):
-                raise ValueError("Non-finite embedding")
-            return [vector[start : start + 1024] for start in range(0, len(vector), 1024)]
-        except (ValueError, TypeError, KeyError, IndexError) as exc:
-            raise UpstreamError("MLServer returned an invalid embedding", 502) from exc
+def _text_input(name: str, values: list[str]) -> dict:
+    return {"name": name, "datatype": "BYTES", "shape": [len(values)], "data": values}
 
 
-class PatentClassifierClient:
+def _float_output(response: httpx.Response, name: str, shape: list[int]) -> list[float]:
+    try:
+        (output,) = [item for item in response.json()["outputs"] if item["name"] == name]
+        data = output["data"]
+        if (
+            output["datatype"] != "FP32"
+            or output["shape"] != shape
+            or not isinstance(data, list)
+            or len(data) != math.prod(shape)
+            or any(type(value) not in (int, float) or not math.isfinite(value) for value in data)
+        ):
+            raise ValueError(f"Invalid {name} tensor")
+        return [float(value) for value in data]
+    except (ValueError, TypeError, KeyError, OverflowError) as exc:
+        raise UpstreamBadResponseError(f"MLServer returned invalid {name}") from exc
+
+
+class SpecterEncoderClient:
     def __init__(self, http: httpx.AsyncClient, model_name: str) -> None:
         self.http = http
         self.model_name = model_name
 
-    async def classify(
-        self, query_vector: list[float], patent_vectors: list[list[float]]
-    ) -> list[PatentClassification]:
-        if not patent_vectors:
+    async def encode(self, text: str) -> list[float]:
+        response = await _infer(self.http, self.model_name, [_text_input("text", [text])])
+        return _float_output(response, "embeddings", [1, SPECTER_DIMENSION])
+
+
+class EttinRerankerClient:
+    def __init__(self, http: httpx.AsyncClient, model_name: str) -> None:
+        self.http = http
+        self.model_name = model_name
+
+    async def rerank(self, query: str, patents: list[PatentMatch]) -> list[float]:
+        if not patents:
             return []
-        count = len(patent_vectors)
         response = await _infer(
             self.http,
             self.model_name,
-            {
-                "inputs": [
-                    {
-                        "name": "embeddings",
-                        "shape": [count, 2048],
-                        "datatype": "FP32",
-                        "parameters": {"content_type": "np"},
-                        "data": [
-                            value for patent in patent_vectors for value in query_vector + patent
-                        ],
-                    }
-                ]
-            },
+            [
+                _text_input("query", [query] * len(patents)),
+                _text_input("title", [patent.title for patent in patents]),
+                _text_input("abstract", [patent.abstract for patent in patents]),
+            ],
         )
-        try:
-            outputs = {item["name"]: item for item in response.json()["outputs"]}
-            labels, scores = outputs["label"], outputs["p_relevant"]
-            for output in [labels, scores]:
-                if output["shape"] != [count, 1] or len(output["data"]) != count:
-                    raise ValueError("Unexpected classification shape")
-            return [
-                PatentClassification(label=label, score=score)
-                for label, score in zip(labels["data"], scores["data"], strict=True)
-            ]
-        except (ValueError, TypeError, KeyError, IndexError) as exc:
-            raise UpstreamError("MLServer returned an invalid classification", 502) from exc
+        return _float_output(response, "scores", [len(patents)])

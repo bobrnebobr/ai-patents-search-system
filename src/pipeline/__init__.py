@@ -1,1 +1,0 @@
-"""Bounded patent labelling pipeline."""

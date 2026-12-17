@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-"""Download a small bibliographic sample from EPO Open Patent Services."""
-
 from __future__ import annotations
 
 import argparse

@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-"""Download English WO/US patent records from EPO OPS into filtered XML pages."""
-
 from __future__ import annotations
 
 import argparse

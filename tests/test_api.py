@@ -2,7 +2,7 @@ from litestar.testing import TestClient
 
 from src.app import create_app
 from src.config import Settings
-from src.pipeline.runtime import QueueFullError
+from src.messaging.errors import QueueFullError
 
 
 class FakePipeline:
@@ -56,12 +56,16 @@ def test_process_accepts_patent_batch() -> None:
         application.state.pipeline = pipeline
         response = client.post(
             "/process",
-            json=[{"patent_id": "EP1", "title": "AI", "abstract": "Classifier"}],
+            json=[
+                {"patent_id": "EP1", "title": "AI", "abstract": "Classifier", "query": "first"},
+                {"patent_id": "EP2", "title": "AI", "abstract": "Classifier", "query": "second"},
+            ],
         )
 
     assert response.status_code == 202
     assert response.json()["status"] == "PENDING"
-    assert pipeline.messages[0].patents[0].patent_id == "EP1"
+    assert [patent.patent_id for patent in pipeline.messages[0].patents] == ["EP1", "EP2"]
+    assert [patent.query for patent in pipeline.messages[0].patents] == ["first", "second"]
 
 
 def test_process_sheds_load_with_retry_after() -> None:

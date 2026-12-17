@@ -1,5 +1,3 @@
-"""Publish an existing holdout comparison to MLflow without rerunning models."""
-
 import argparse
 import hashlib
 import json
@@ -38,7 +36,9 @@ def validate_result(frame: pd.DataFrame, path: Path, expected: dict) -> dict:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description="Publish an existing holdout comparison to MLflow without rerunning models."
+    )
     parser.add_argument("directory", type=Path, help="Directory containing the completed report")
     args = parser.parse_args()
     directory = args.directory

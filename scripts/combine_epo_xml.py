@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-"""Combine EPO OPS XML pages into one valid exchange-documents XML file."""
-
 from __future__ import annotations
 
 import argparse

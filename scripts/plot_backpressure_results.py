@@ -1,5 +1,3 @@
-"""Build comparison charts and a compact summary from experiment CSV files."""
-
 import argparse
 from pathlib import Path
 

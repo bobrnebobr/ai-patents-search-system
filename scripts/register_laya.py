@@ -1,5 +1,3 @@
-"""Register a pinned, self-contained Laya checkpoint as challenger, preserving champion."""
-
 import argparse
 import hashlib
 import json
@@ -22,7 +20,11 @@ REVISION = "7b928d828b7b0e022f929d9bd2e44165aa270148"
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=(
+            "Register a pinned, self-contained Laya checkpoint as challenger, preserving champion."
+        )
+    )
     parser.add_argument("--model-name", default="patent-classifier")
     args = parser.parse_args()
     load_dotenv(ROOT / ".env")

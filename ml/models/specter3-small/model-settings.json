@@ -1,0 +1,4 @@
+{
+  "name": "specter3-small",
+  "implementation": "ml.runtime.Specter3Runtime"
+}

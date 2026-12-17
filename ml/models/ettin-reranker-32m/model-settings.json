@@ -1,0 +1,4 @@
+{
+  "name": "ettin-reranker-32m",
+  "implementation": "ml.runtime.EttinRuntime"
+}

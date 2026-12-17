@@ -1,5 +1,3 @@
-"""Compare pinned classifier versions on the frozen bilingual diagnostic benchmark."""
-
 import argparse
 import hashlib
 import json
@@ -202,7 +200,11 @@ def run_local(url: str, laya_path: Path, batch_size: int) -> Path:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=(
+            "Compare pinned classifier versions on the frozen bilingual diagnostic benchmark."
+        )
+    )
     parser.add_argument("--url", default="http://127.0.0.1:8080")
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--local-only", action="store_true", help="Do not write to remote MLflow")

@@ -1,23 +1,21 @@
-"""Stream JSONL patents into the bounded queue without an in-memory backlog."""
-
 import argparse
 import asyncio
 import json
 import sys
 from pathlib import Path
 
-from pydantic import ValidationError
-
-from src.config import Settings
-from src.pipeline.runtime import PipelineRuntime, QueueFullError
-from src.pipeline.schemas import Patent, TaskMessage
-
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from src.config import Settings  # noqa: E402
+from src.messaging.broker import PipelineRuntime  # noqa: E402
+from src.messaging.errors import QueueFullError  # noqa: E402
+from src.schemas import Patent, TaskMessage, TaskType  # noqa: E402
+from src.schemas.patents import validate_index_patents  # noqa: E402
 
-async def publish(path: Path) -> None:
+
+async def publish(path: Path, task_type: TaskType = "CLASSIFY_PATENTS") -> None:
     if not path.is_file():
         raise FileNotFoundError(f"JSONL file does not exist: {path}")
 
@@ -34,9 +32,11 @@ async def publish(path: Path) -> None:
                     continue
                 try:
                     patent = Patent.model_validate(json.loads(line))
-                except (json.JSONDecodeError, ValidationError) as error:
+                    if task_type == "INDEX_PATENTS":
+                        validate_index_patents([patent])
+                except ValueError as error:
                     raise ValueError(f"invalid patent at {path}:{line_number}: {error}") from error
-                message = TaskMessage(patents=[patent])
+                message = TaskMessage(task_type=task_type, patents=[patent])
                 message_retries = 0
                 while True:
                     try:
@@ -68,8 +68,14 @@ async def publish(path: Path) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("jsonl", type=Path)
+    parser.add_argument(
+        "--task-type",
+        choices=("CLASSIFY_PATENTS", "INDEX_PATENTS"),
+        default="CLASSIFY_PATENTS",
+    )
+    args = parser.parse_args()
     try:
-        asyncio.run(publish(parser.parse_args().jsonl))
+        asyncio.run(publish(args.jsonl, args.task_type))
     except KeyboardInterrupt:
         print("Publication interrupted", file=sys.stderr)
         raise SystemExit(130) from None

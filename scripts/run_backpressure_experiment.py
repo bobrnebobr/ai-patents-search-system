@@ -1,5 +1,3 @@
-"""Send sample patents and record one-second pipeline metrics to CSV."""
-
 import argparse
 import asyncio
 import csv
@@ -77,7 +75,14 @@ async def run(args: argparse.Namespace) -> None:
             async with httpx.AsyncClient(timeout=10) as client:
                 for record in itertools.cycle(records):
                     before = time.monotonic()
-                    response = await client.post(args.url, json=[record])
+                    response = await client.post(
+                        args.url,
+                        json={
+                            "task_type": "CLASSIFY_PATENTS",
+                            "query": record.get("query") or args.query,
+                            "patents": [record],
+                        },
+                    )
                     latency = (time.monotonic() - before) * 1000
                     async with counters_lock:
                         if response.status_code == 202:
@@ -139,7 +144,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--sample", type=Path, default=Path("data/experiment/patents.jsonl"))
-    parser.add_argument("--url", default="http://localhost:8000/process")
+    parser.add_argument("--url", default="http://localhost:8000/api/v1/tasks")
+    parser.add_argument("--query", default="artificial intelligence")
     parser.add_argument("--duration", type=float, default=60)
     parser.add_argument("--queue", default="patent.tasks")
     parser.add_argument("--rabbit-management", default="http://localhost:15672")
